@@ -748,6 +748,19 @@ namespace replication
             }
         }
 
+        void IOCL_CTReplica::SendFinalAck(const SuccessorKey &succ, SuccessorInfo &info)
+        {
+            /* Send out the Final ACK to all successors */
+            predFinalSend.set_s(succ.s_shardtag);
+            predFinalSend.set_predidx(info.predidx);
+            if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
+            {
+                RWarning("Failed to send SuccessorRequest message to client");
+            }
+            // Mark that we've sent to this successor
+            info.final_sent = true;
+        }
+
         void IOCL_CTReplica::ReadyRoutine(uint64_t intkey, std::set<uint32_t, EntryReadyCompareIdx> &sq)
         {
             while (!sq.empty()) {
@@ -764,14 +777,7 @@ namespace replication
                     const SuccessorKey &succ = kv.first;
                     SuccessorInfo &succ_info = kv.second;
                     if (!succ_info.final_sent) {
-                        predFinalSend.set_s(succ.s_shardtag);
-                        predFinalSend.set_predidx(succ_info.predidx);
-                        if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                        {
-                            RWarning("Failed to send SuccessorRequest message to client");
-                        }
-                        // Mark that we've sent to this successor
-                        succ_info.final_sent = true;
+                        SendFinalAck(succ, succ_info);
                     }
                 }
 
@@ -951,14 +957,7 @@ namespace replication
                             const SuccessorKey &succ = kv.first;
                             SuccessorInfo &succ_info = kv.second;
                             if (!succ_info.final_sent) {
-                                predFinalSend.set_s(succ.s_shardtag);
-                                predFinalSend.set_predidx(succ_info.predidx);
-                                if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                                {
-                                    RWarning("Failed to send SuccessorRequest message to client");
-                                }
-                                // Mark that we've sent to this successor
-                                succ_info.final_sent = true;
+                                SendFinalAck(succ, succ_info);
                             }
                         }
                         /* Assign it a real opnum for this view in the ordered log */
@@ -1392,14 +1391,7 @@ namespace replication
             if (entry.state == IOCL_STATE_READY ||
                 entry.state == IOCL_STATE_PREPARED ||
                 entry.state == IOCL_STATE_COMMITTED) {
-                /* Send out the Final ACK to all successors */
-                predFinalSend.set_predidx(msg.predidx());
-                predFinalSend.set_s(msg.s());
-                succ_it->second.final_sent = true; // Mark that we've sent final ACK to this successor
-                if (!(transport->SendMessageToReplica(this, msg.shardidx(), 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                {
-                    RWarning("Failed to send SuccessorRequest message to client");
-                }
+                SendFinalAck(succ, succ_it->second);
             }
 
             return;
