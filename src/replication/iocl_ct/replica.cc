@@ -1293,6 +1293,7 @@ namespace replication
         {
             auto it = shardtagToEntryIdx.find(msg.s());
             if (it == shardtagToEntryIdx.end()) {
+                /* Received finalAck from predecessor for successor operation that hasn't arrived yet */
                 uint64_t curr_finals_mask = outstandingCoordinationFinals[msg.s()];
                 uint64_t bit = 1ULL << msg.predidx();
                 if ((curr_finals_mask & bit) == 0) {
@@ -1321,7 +1322,7 @@ namespace replication
                         msg.predidx(), entry.myShardTag);
                 return;
             }
-            /* Now it is safe to Execute this operation! */
+            /* Now it is safe to Execute this operation when we get to it in the ordered log */
             /* Check if it is waiting to be executed */
             if ((entry.state == IOCL_STATE_COMMITTED) && (entry.final_ack_count == entry.num_predecessors)) {
                 auto sublog = perKeySubLogs.find(entry.intkey);
