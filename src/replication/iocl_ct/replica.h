@@ -213,7 +213,9 @@ namespace replication
                 size_t head = 0;
             };
             ska::flat_hash_map<uint64_t, PerKeySubLog> perKeySubLogs;
-            // Per-key entries waiting to send final ACKs.
+
+            // Per-key entries waiting to receive or become eligible to send final ACKs.
+            // Each stored queue is nonempty, and only its head has canAck set.
             ska::flat_hash_map<uint64_t, std::deque<uint32_t>> fackSendQ;
 
             /*******************************/

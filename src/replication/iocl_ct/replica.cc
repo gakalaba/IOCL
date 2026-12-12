@@ -229,8 +229,7 @@ namespace replication
                     track acks there, and i don't want to implement the final
                     ACK probably via piggybacking mechanism)*/
                     if ((perKeySubLogs.find(entry->intkey) != perKeySubLogs.end()) ||
-                        (entry->final_ack_count != entry->num_predecessors)) {
-                        // Add ourselves to the perKeySubLog to be executed when all N Acks arrive
+                        (entry->final_ack_count != entry->num_predecessors) || !entry->canAck) {
                         auto &sublog = perKeySubLogs[entry->intkey];
                         sublog.ops.push_back(lastCommitted);
                     } else {
@@ -732,8 +731,8 @@ namespace replication
                 const IoclEntry *head_entry = FindInLog(headOpnum);
                 // ASSERT(head_entry->state == IOCL_STATE_COMMITTED);
 
-                if (head_entry->final_ack_count != head_entry->num_predecessors) {
-                    /* Still waiting on final ACKs, done with loop */
+                if (head_entry->final_ack_count != head_entry->num_predecessors || !head_entry->canAck) {
+                    /* Still waiting on final ACKs or prefix to receive finalACKs, done with loop */
                     // ASSERT(head_entry->final_ack_count <= head_entry->num_predecessors);
                     break;
                 }
@@ -789,6 +788,12 @@ namespace replication
             /* Only the head can send FinalAcks while the key has waiters. */
             auto queue = fackSendQ.find(entry.intkey);
             if (queue != fackSendQ.end()) {
+                /* A prefix on the same key already exists in fackSendQ[K], so enqueue this operation */
+                ASSERT(!queue->second.empty());
+                /* This means the operation cannot issue finalAcks to successors yet, it must wait to become the head of fackSendQ[K]*/
+                ASSERT(!entry.canAck);
+                /* The current heads of all fackSendQs should have issued finalAcks/canAck = true */
+                ASSERT(Entry(queue->second.front()).canAck);
                 queue->second.push_back(idx);
             } else {
                 EnableFinalAcks(entry);
@@ -1260,7 +1265,8 @@ namespace replication
             {
                 /*
                  * We have a quorum of PrepareOK messages for this
-                 * opnumber. Execute it and all previous operations.
+                 * opnumber.
+                 * Commit the replicated prefix and execute entries whose FinalAcks are ready.
                  *
                  * (Note that we might have already executed it. That's fine,
                  * we just won't do anything.)
@@ -1322,11 +1328,41 @@ namespace replication
                         msg.predidx(), entry.myShardTag);
                 return;
             }
-            /* Now it is safe to Execute this operation when we get to it in the ordered log */
-            /* Check if it is waiting to be executed */
-            if ((entry.state == IOCL_STATE_COMMITTED) && (entry.final_ack_count == entry.num_predecessors)) {
+            /* Optimization to return early */
+            if (entry.final_ack_count != entry.num_predecessors || !entry.canAck) {
+                return;
+            }
+
+            auto queue = fackSendQ.find(entry.intkey);
+            IoclEntry *hd = nullptr;
+            if (queue != fackSendQ.end()) {
+                hd = &Entry(queue->second.front());
+                /* Current head already issued finalAcks to successors when it became the head */
+                ASSERT(hd->canAck);
+            }
+            /* Each head gains permission to send FinalAcks when it becomes head.
+               An operation becomes head either in this loop, or in AppendReadyEntry
+               if there were no other operations in the fackSendQ for that key.
+               Once the head has received all incoming FinalAcks, pop it and enable
+               the next head, if any, to send its outgoing FinalAcks. */
+            if (hd == &entry) {
+                auto &waiters = queue->second;
+                while (hd->final_ack_count == hd->num_predecessors) {
+                    waiters.pop_front();
+                    if (waiters.empty()) {
+                        fackSendQ.erase(queue);
+                        break;
+                    }
+                    IoclEntry *next_hd = &Entry(waiters.front());
+                    ASSERT(!next_hd->canAck);
+                    /* Next head gets canAck = true and sends finalAcks to all successors */
+                    EnableFinalAcks(*next_hd);
+                    hd = next_hd;
+                }
+            }
+            if (entry.state == IOCL_STATE_COMMITTED) {
                 auto sublog = perKeySubLogs.find(entry.intkey);
-                // ASSERT(sublog != perKeySubLogs.end());
+                ASSERT(sublog != perKeySubLogs.end());
                 // TODO ASSERT WE ARE IN THE LOG
                 ReadyFinalRoutine(entry.intkey, sublog->second);
             }
@@ -1373,10 +1409,8 @@ namespace replication
             //     Warning("Duplicate successor request received for successor %lu on shard %u", msg.s(), msg.shardidx());
             //     ASSERT(succ_it->second.predidx == msg.predidx());
             // }
-            /* Reply to the successor if we've already been added to the ordered log */
-            if (entry.state == IOCL_STATE_READY ||
-                entry.state == IOCL_STATE_PREPARED ||
-                entry.state == IOCL_STATE_COMMITTED) {
+            /* Send finalAcks to successors if canAck = true: the entry is in the log and the same-key log prefix all received their predecessor finalAcks */
+            if (entry.canAck) {
                 SendFinalAck(succ, succ_it->second);
             }
 
