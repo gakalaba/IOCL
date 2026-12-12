@@ -764,6 +764,15 @@ namespace replication
         void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
         {
             IoclEntry &entry = Entry(idx);
+            /* Send out the Final ACK to all successors */
+            for (auto& kv : entry.successors) {
+                const SuccessorKey &succ = kv.first;
+                SuccessorInfo &succ_info = kv.second;
+                if (!succ_info.final_sent) {
+                    SendFinalAck(succ, succ_info);
+                }
+            }
+
             /* Assign it a real opnum for this view in the ordered log */
             // ASSERT(entry.viewstamp.opnum - 1 == idx);
             entry.viewstamp = viewstamp_t(view, ++lastOp);
@@ -798,15 +807,6 @@ namespace replication
                 }
                 /* Progress to REQUEST ordered */
                 sq.erase(sq.begin());
-                /* Send out the Final ACK to all successors */
-                for (auto& kv : head.successors) {
-                    const SuccessorKey &succ = kv.first;
-                    SuccessorInfo &succ_info = kv.second;
-                    if (!succ_info.final_sent) {
-                        SendFinalAck(succ, succ_info);
-                    }
-                }
-
                 AppendReadyEntry(idx);
             }
             if (sq.empty()) {
@@ -954,14 +954,6 @@ namespace replication
                         InsertInSubqueue(entry.intkey, i-1);
                     } else {
                         /* FAST PATH: Skip Subqeuue strucutre entirely */
-                        /* Send out the Final ACK to all successors */
-                        for (auto& kv : entry.successors) {
-                            const SuccessorKey &succ = kv.first;
-                            SuccessorInfo &succ_info = kv.second;
-                            if (!succ_info.final_sent) {
-                                SendFinalAck(succ, succ_info);
-                            }
-                        }
                         AppendReadyEntry(i-1);
                     }
                 }
