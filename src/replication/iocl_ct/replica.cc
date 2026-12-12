@@ -763,6 +763,7 @@ namespace replication
 
         void IOCL_CTReplica::EnableFinalAcks(IoclEntry &entry)
         {
+            entry.canAck = true;
             /* Send out the Final ACK to all successors */
             for (auto& kv : entry.successors) {
                 const SuccessorKey &succ = kv.first;
@@ -776,8 +777,6 @@ namespace replication
         void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
         {
             IoclEntry &entry = Entry(idx);
-            EnableFinalAcks(entry);
-
             /* Assign it a real opnum for this view in the ordered log */
             // ASSERT(entry.viewstamp.opnum - 1 == idx);
             entry.viewstamp = viewstamp_t(view, ++lastOp);
@@ -786,6 +785,17 @@ namespace replication
 
             /* Add the request to my log */
             AppendToLog(lastOp, idx);
+
+            /* Only the head can send FinalAcks while the key has waiters. */
+            auto queue = fackSendQ.find(entry.intkey);
+            if (queue != fackSendQ.end()) {
+                queue->second.push_back(idx);
+            } else {
+                EnableFinalAcks(entry);
+                if (entry.final_ack_count != entry.num_predecessors) {
+                    fackSendQ[entry.intkey].push_back(idx);
+                }
+            }
 
             if (lastOp - lastBatchEnd + 1 > batchSize)
             {
