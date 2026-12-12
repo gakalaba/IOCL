@@ -753,9 +753,9 @@ namespace replication
             /* Send out the Final ACK to all successors */
             predFinalSend.set_s(succ.s_shardtag);
             predFinalSend.set_predidx(info.predidx);
-            if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
+            if (!transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend))
             {
-                RWarning("Failed to send SuccessorRequest message to client");
+                RWarning("Failed to send final ACK to successor leader");
             }
             // Mark that we've sent to this successor
             info.final_sent = true;
