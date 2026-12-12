@@ -761,9 +761,8 @@ namespace replication
             info.final_sent = true;
         }
 
-        void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
+        void IOCL_CTReplica::EnableFinalAcks(IoclEntry &entry)
         {
-            IoclEntry &entry = Entry(idx);
             /* Send out the Final ACK to all successors */
             for (auto& kv : entry.successors) {
                 const SuccessorKey &succ = kv.first;
@@ -772,6 +771,12 @@ namespace replication
                     SendFinalAck(succ, succ_info);
                 }
             }
+        }
+
+        void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
+        {
+            IoclEntry &entry = Entry(idx);
+            EnableFinalAcks(entry);
 
             /* Assign it a real opnum for this view in the ordered log */
             // ASSERT(entry.viewstamp.opnum - 1 == idx);
