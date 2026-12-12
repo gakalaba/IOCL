@@ -958,7 +958,7 @@ namespace replication
                         /* SLOW PATH: Insert into the perKeySubqueue so that Head Of Line Blocking begins! */
                         InsertInSubqueue(entry.intkey, i-1);
                     } else {
-                        /* FAST PATH: Skip Subqeuue strucutre entirely */
+                        /* Fast path: skip the pending-operation subqueue. */
                         AppendReadyEntry(i-1);
                     }
                 }
