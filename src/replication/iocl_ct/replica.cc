@@ -761,6 +761,32 @@ namespace replication
             info.final_sent = true;
         }
 
+        void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
+        {
+            IoclEntry &entry = Entry(idx);
+            /* Assign it a real opnum for this view in the ordered log */
+            // ASSERT(entry.viewstamp.opnum - 1 == idx);
+            entry.viewstamp = viewstamp_t(view, ++lastOp);
+            /* Set it as Prepared (since it isn't quite committed yet ) */
+            entry.state = IOCL_STATE_PREPARED;
+
+            /* Add the request to my log */
+            AppendToLog(lastOp, idx);
+
+            if (lastOp - lastBatchEnd + 1 > batchSize)
+            {
+                CloseBatch();
+            }
+            else
+            {
+                Panic("should always be batching with IOCL protocol");
+                if (!closeBatchTimeout->Active())
+                {
+                    closeBatchTimeout->Start();
+                }
+            }
+        }
+
         void IOCL_CTReplica::ReadyRoutine(uint64_t intkey, std::set<uint32_t, EntryReadyCompareIdx> &sq)
         {
             while (!sq.empty()) {
@@ -781,31 +807,7 @@ namespace replication
                     }
                 }
 
-                /* Assign it a real opnum for this view in the ordered log */
-                // ASSERT(head.viewstamp.opnum - 1 == idx);
-                viewstamp_t v;
-                ++this->lastOp;
-                v.view = this->view;
-                v.opnum = this->lastOp;
-                head.viewstamp = v;
-                /* Set it as Prepared (since it isn't quite committed yet ) */
-                head.state = IOCL_STATE_PREPARED;
-
-                /* Add the request to my log */
-                AppendToLog(head.viewstamp.opnum, idx);
-
-                if (lastOp - lastBatchEnd + 1 > batchSize)
-                {
-                    CloseBatch();
-                }
-                else
-                {
-                    Panic("should always be batching with IOCL protocol");
-                    if (!closeBatchTimeout->Active())
-                    {
-                        closeBatchTimeout->Start();
-                    }
-                }
+                AppendReadyEntry(idx);
             }
             if (sq.empty()) {
                 /* If we've executed everything in the sublog, remove it to save space */
@@ -960,31 +962,7 @@ namespace replication
                                 SendFinalAck(succ, succ_info);
                             }
                         }
-                        /* Assign it a real opnum for this view in the ordered log */
-                        // ASSERT(entry.viewstamp.opnum - 1 == i-1);
-                        viewstamp_t v;
-                        ++this->lastOp;
-                        v.view = this->view;
-                        v.opnum = this->lastOp;
-                        entry.viewstamp = v;
-                        /* Set it as Prepared (since it isn't quite committed yet ) */
-                        entry.state = IOCL_STATE_PREPARED;
-
-                        /* Add the request to my log */
-                        AppendToLog(entry.viewstamp.opnum, i-1);
-
-                        if (lastOp - lastBatchEnd + 1 > batchSize)
-                        {
-                            CloseBatch();
-                        }
-                        else
-                        {
-                            Panic("should always be batching with IOCL protocol");
-                            if (!closeBatchTimeout->Active())
-                            {
-                                closeBatchTimeout->Start();
-                            }
-                        }
+                        AppendReadyEntry(i-1);
                     }
                 }
                 nullCommitTimeout->Reset();

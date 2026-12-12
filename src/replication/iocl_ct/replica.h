@@ -272,6 +272,7 @@ namespace replication
             void CloseBatch();
             void CloseUnorderedBatch();
             void ReadyRoutine(uint64_t intkey, std::set<uint32_t, EntryReadyCompareIdx> &sq);
+            void AppendReadyEntry(uint32_t idx);
             void ReadyFinalRoutine(uint64_t intkey, PerKeySubLog &sublog);
             void SendFinalAck(const SuccessorKey &succ, SuccessorInfo &info);
             void AppendToLog(opnum_t new_entry_opnum, uint32_t idx);
