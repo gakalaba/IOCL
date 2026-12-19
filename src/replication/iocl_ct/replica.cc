@@ -951,7 +951,7 @@ namespace replication
                     if (readyNow) {
                         /* Assign a final TS */
                         entry.finalTs = candidateFinalTs;
-                        lastReadyTS[entry.intkey] = std::max(lastReadyTs[entry.intkey], entry.finalTs + 1);
+                        lastReadyTS[entry.intkey] = std::max(lastReadyTS[entry.intkey], entry.finalTs + 1);
                         /* Assign it ready state */
                         entry.state = IOCL_STATE_READY;
                     }
