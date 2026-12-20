@@ -229,8 +229,7 @@ namespace replication
                     track acks there, and i don't want to implement the final
                     ACK probably via piggybacking mechanism)*/
                     if ((perKeySubLogs.find(entry->intkey) != perKeySubLogs.end()) ||
-                        (entry->final_ack_count != entry->num_predecessors)) {
-                        // Add ourselves to the perKeySubLog to be executed when all N Acks arrive
+                        (entry->final_ack_count != entry->num_predecessors) || !entry->canAck) {
                         auto &sublog = perKeySubLogs[entry->intkey];
                         sublog.ops.push_back(lastCommitted);
                     } else {
@@ -732,8 +731,8 @@ namespace replication
                 const IoclEntry *head_entry = FindInLog(headOpnum);
                 // ASSERT(head_entry->state == IOCL_STATE_COMMITTED);
 
-                if (head_entry->final_ack_count != head_entry->num_predecessors) {
-                    /* Still waiting on final ACKs, done with loop */
+                if (head_entry->final_ack_count != head_entry->num_predecessors || !head_entry->canAck) {
+                    /* Still waiting on final ACKs or prefix to receive finalACKs, done with loop */
                     // ASSERT(head_entry->final_ack_count <= head_entry->num_predecessors);
                     break;
                 }
@@ -748,6 +747,75 @@ namespace replication
             }
         }
 
+        void IOCL_CTReplica::SendFinalAck(const SuccessorKey &succ, SuccessorInfo &info)
+        {
+            /* Send out the Final ACK to all successors */
+            predFinalSend.set_s(succ.s_shardtag);
+            predFinalSend.set_predidx(info.predidx);
+            if (!transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend))
+            {
+                RWarning("Failed to send final ACK to successor leader");
+            }
+            // Mark that we've sent to this successor
+            info.final_sent = true;
+        }
+
+        void IOCL_CTReplica::EnableFinalAcks(IoclEntry &entry)
+        {
+            entry.canAck = true;
+            /* Send out the Final ACK to all successors */
+            for (auto& kv : entry.successors) {
+                const SuccessorKey &succ = kv.first;
+                SuccessorInfo &succ_info = kv.second;
+                if (!succ_info.final_sent) {
+                    SendFinalAck(succ, succ_info);
+                }
+            }
+        }
+
+        void IOCL_CTReplica::AppendReadyEntry(uint32_t idx)
+        {
+            IoclEntry &entry = Entry(idx);
+            /* Assign it a real opnum for this view in the ordered log */
+            // ASSERT(entry.viewstamp.opnum - 1 == idx);
+            entry.viewstamp = viewstamp_t(view, ++lastOp);
+            /* Set it as Prepared (since it isn't quite committed yet ) */
+            entry.state = IOCL_STATE_PREPARED;
+
+            /* Add the request to my log */
+            AppendToLog(lastOp, idx);
+
+            /* Only the head can send FinalAcks while the key has waiters. */
+            auto queue = fackSendQ.find(entry.intkey);
+            if (queue != fackSendQ.end()) {
+                /* A prefix on the same key already exists in fackSendQ[K], so enqueue this operation */
+                ASSERT(!queue->second.empty());
+                /* This means the operation cannot issue finalAcks to successors yet, it must wait to become the head of fackSendQ[K]*/
+                ASSERT(!entry.canAck);
+                /* The current heads of all fackSendQs should have issued finalAcks/canAck = true */
+                ASSERT(Entry(queue->second.front()).canAck);
+                queue->second.push_back(idx);
+            } else {
+                EnableFinalAcks(entry);
+                if (entry.final_ack_count != entry.num_predecessors) {
+                    fackSendQ[entry.intkey].push_back(idx);
+                }
+            }
+
+            if (lastOp - lastBatchEnd + 1 > batchSize)
+            {
+                CloseBatch();
+            }
+            else
+            {
+                Panic("should always be batching with IOCL protocol");
+                if (!closeBatchTimeout->Active())
+                {
+                    closeBatchTimeout->Start();
+                }
+            }
+        }
+
         void IOCL_CTReplica::ReadyRoutine(uint64_t intkey, std::set<uint32_t, EntryReadyCompareIdx> &sq)
         {
             while (!sq.empty()) {
@@ -759,47 +827,7 @@ namespace replication
                 }
                 /* Progress to REQUEST ordered */
                 sq.erase(sq.begin());
-                /* Send out the Final ACK to all successors */
-                for (auto& kv : head.successors) {
-                    const SuccessorKey &succ = kv.first;
-                    SuccessorInfo &succ_info = kv.second;
-                    if (!succ_info.final_sent) {
-                        predFinalSend.set_s(succ.s_shardtag);
-                        predFinalSend.set_predidx(succ_info.predidx);
-                        if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                        {
-                            RWarning("Failed to send SuccessorRequest message to client");
-                        }
-                        // Mark that we've sent to this successor
-                        succ_info.final_sent = true;
-                    }
-                }
-
-                /* Assign it a real opnum for this view in the ordered log */
-                // ASSERT(head.viewstamp.opnum - 1 == idx);
-                viewstamp_t v;
-                ++this->lastOp;
-                v.view = this->view;
-                v.opnum = this->lastOp;
-                head.viewstamp = v;
-                /* Set it as Prepared (since it isn't quite committed yet ) */
-                head.state = IOCL_STATE_PREPARED;
-
-                /* Add the request to my log */
-                AppendToLog(head.viewstamp.opnum, idx);
-
-                if (lastOp - lastBatchEnd + 1 > batchSize)
-                {
-                    CloseBatch();
-                }
-                else
-                {
-                    Panic("should always be batching with IOCL protocol");
-                    if (!closeBatchTimeout->Active())
-                    {
-                        closeBatchTimeout->Start();
-                    }
-                }
+                AppendReadyEntry(idx);
             }
             if (sq.empty()) {
                 /* If we've executed everything in the sublog, remove it to save space */
@@ -923,7 +951,7 @@ namespace replication
                     if (readyNow) {
                         /* Assign a final TS */
                         entry.finalTs = candidateFinalTs;
-                        lastReadyTS[entry.intkey] = std::max(lastReadyTs[entry.intkey], entry.finalTs + 1);
+                        lastReadyTS[entry.intkey] = std::max(lastReadyTS[entry.intkey], entry.finalTs + 1);
                         /* Assign it ready state */
                         entry.state = IOCL_STATE_READY;
                     }
@@ -945,47 +973,8 @@ namespace replication
                         /* SLOW PATH: Insert into the perKeySubqueue so that Head Of Line Blocking begins! */
                         InsertInSubqueue(entry.intkey, i-1);
                     } else {
-                        /* FAST PATH: Skip Subqeuue strucutre entirely */
-                        /* Send out the Final ACK to all successors */
-                        for (auto& kv : entry.successors) {
-                            const SuccessorKey &succ = kv.first;
-                            SuccessorInfo &succ_info = kv.second;
-                            if (!succ_info.final_sent) {
-                                predFinalSend.set_s(succ.s_shardtag);
-                                predFinalSend.set_predidx(succ_info.predidx);
-                                if (!(transport->SendMessageToReplica(this, succ.s_shardidx, 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                                {
-                                    RWarning("Failed to send SuccessorRequest message to client");
-                                }
-                                // Mark that we've sent to this successor
-                                succ_info.final_sent = true;
-                            }
-                        }
-                        /* Assign it a real opnum for this view in the ordered log */
-                        // ASSERT(entry.viewstamp.opnum - 1 == i-1);
-                        viewstamp_t v;
-                        ++this->lastOp;
-                        v.view = this->view;
-                        v.opnum = this->lastOp;
-                        entry.viewstamp = v;
-                        /* Set it as Prepared (since it isn't quite committed yet ) */
-                        entry.state = IOCL_STATE_PREPARED;
-
-                        /* Add the request to my log */
-                        AppendToLog(entry.viewstamp.opnum, i-1);
-
-                        if (lastOp - lastBatchEnd + 1 > batchSize)
-                        {
-                            CloseBatch();
-                        }
-                        else
-                        {
-                            Panic("should always be batching with IOCL protocol");
-                            if (!closeBatchTimeout->Active())
-                            {
-                                closeBatchTimeout->Start();
-                            }
-                        }
+                        /* Fast path: skip the pending-operation subqueue. */
+                        AppendReadyEntry(i-1);
                     }
                 }
                 nullCommitTimeout->Reset();
@@ -1276,7 +1265,8 @@ namespace replication
             {
                 /*
                  * We have a quorum of PrepareOK messages for this
-                 * opnumber. Execute it and all previous operations.
+                 * opnumber.
+                 * Commit the replicated prefix and execute entries whose FinalAcks are ready.
                  *
                  * (Note that we might have already executed it. That's fine,
                  * we just won't do anything.)
@@ -1309,6 +1299,7 @@ namespace replication
         {
             auto it = shardtagToEntryIdx.find(msg.s());
             if (it == shardtagToEntryIdx.end()) {
+                /* Received finalAck from predecessor for successor operation that hasn't arrived yet */
                 uint64_t curr_finals_mask = outstandingCoordinationFinals[msg.s()];
                 uint64_t bit = 1ULL << msg.predidx();
                 if ((curr_finals_mask & bit) == 0) {
@@ -1337,11 +1328,41 @@ namespace replication
                         msg.predidx(), entry.myShardTag);
                 return;
             }
-            /* Now it is safe to Execute this operation! */
-            /* Check if it is waiting to be executed */
-            if ((entry.state == IOCL_STATE_COMMITTED) && (entry.final_ack_count == entry.num_predecessors)) {
+            /* Optimization to return early */
+            if (entry.final_ack_count != entry.num_predecessors || !entry.canAck) {
+                return;
+            }
+
+            auto queue = fackSendQ.find(entry.intkey);
+            IoclEntry *hd = nullptr;
+            if (queue != fackSendQ.end()) {
+                hd = &Entry(queue->second.front());
+                /* Current head already issued finalAcks to successors when it became the head */
+                ASSERT(hd->canAck);
+            }
+            /* Each head gains permission to send FinalAcks when it becomes head.
+               An operation becomes head either in this loop, or in AppendReadyEntry
+               if there were no other operations in the fackSendQ for that key.
+               Once the head has received all incoming FinalAcks, pop it and enable
+               the next head, if any, to send its outgoing FinalAcks. */
+            if (hd == &entry) {
+                auto &waiters = queue->second;
+                while (hd->final_ack_count == hd->num_predecessors) {
+                    waiters.pop_front();
+                    if (waiters.empty()) {
+                        fackSendQ.erase(queue);
+                        break;
+                    }
+                    IoclEntry *next_hd = &Entry(waiters.front());
+                    ASSERT(!next_hd->canAck);
+                    /* Next head gets canAck = true and sends finalAcks to all successors */
+                    EnableFinalAcks(*next_hd);
+                    hd = next_hd;
+                }
+            }
+            if (entry.state == IOCL_STATE_COMMITTED) {
                 auto sublog = perKeySubLogs.find(entry.intkey);
-                // ASSERT(sublog != perKeySubLogs.end());
+                ASSERT(sublog != perKeySubLogs.end());
                 // TODO ASSERT WE ARE IN THE LOG
                 ReadyFinalRoutine(entry.intkey, sublog->second);
             }
@@ -1388,18 +1409,9 @@ namespace replication
             //     Warning("Duplicate successor request received for successor %lu on shard %u", msg.s(), msg.shardidx());
             //     ASSERT(succ_it->second.predidx == msg.predidx());
             // }
-            /* Reply to the successor if we've already been added to the ordered log */
-            if (entry.state == IOCL_STATE_READY ||
-                entry.state == IOCL_STATE_PREPARED ||
-                entry.state == IOCL_STATE_COMMITTED) {
-                /* Send out the Final ACK to all successors */
-                predFinalSend.set_predidx(msg.predidx());
-                predFinalSend.set_s(msg.s());
-                succ_it->second.final_sent = true; // Mark that we've sent final ACK to this successor
-                if (!(transport->SendMessageToReplica(this, msg.shardidx(), 0, MsgType::COORD_FINAL_TYPE, predFinalSend)))
-                {
-                    RWarning("Failed to send SuccessorRequest message to client");
-                }
+            /* Send finalAcks to successors if canAck = true: the entry is in the log and the same-key log prefix all received their predecessor finalAcks */
+            if (entry.canAck) {
+                SendFinalAck(succ, succ_it->second);
             }
 
             return;

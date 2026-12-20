@@ -33,6 +33,7 @@
 #ifndef _IOCL_CT_REPLICA_H_
 #define _IOCL_CT_REPLICA_H_
 
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -108,6 +109,7 @@ namespace replication
             int ACKs;
             uint64_t final_ack_mask = 0; // num_predecessors <= 64, so can fit in a 64-bit int
             uint8_t final_ack_count = 0;
+            bool canAck = false;
             // keep track of all your successors to send the final ACK! (successor shardtag, successor shardidx, predix) -> have we sent the final ACK to this successor already?
             std::unordered_map<SuccessorKey, SuccessorInfo, SuccessorKeyHash> successors;
             // string hash;
@@ -212,6 +214,10 @@ namespace replication
             };
             ska::flat_hash_map<uint64_t, PerKeySubLog> perKeySubLogs;
 
+            // Per-key entries waiting to receive or become eligible to send final ACKs.
+            // Each stored queue is nonempty, and only its head has canAck set.
+            ska::flat_hash_map<uint64_t, std::deque<uint32_t>> fackSendQ;
+
             /*******************************/
             /* IOCL_CT specific structures */
             /*******************************/
@@ -272,7 +278,10 @@ namespace replication
             void CloseBatch();
             void CloseUnorderedBatch();
             void ReadyRoutine(uint64_t intkey, std::set<uint32_t, EntryReadyCompareIdx> &sq);
+            void AppendReadyEntry(uint32_t idx);
             void ReadyFinalRoutine(uint64_t intkey, PerKeySubLog &sublog);
+            void EnableFinalAcks(IoclEntry &entry);
+            void SendFinalAck(const SuccessorKey &succ, SuccessorInfo &info);
             void AppendToLog(opnum_t new_entry_opnum, uint32_t idx);
             IoclEntry *FindInLog(opnum_t opnum);
             viewstamp_t LastViewstampOfLog() const;
