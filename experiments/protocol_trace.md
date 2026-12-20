@@ -1,6 +1,21 @@
 # IOCL_CT and Spanner benchmark traces
 
-Build a separate binary for tracing. The default build compiles out the trace calls, buffers, and per-request trace fields. Use the default build for baseline throughput and latency. The enabled build takes monotonic timestamps and writes bounded records in memory. Sampling reduces the cost of collection. In particular, finding an IOCL_CT operation's rank at POQ insertion walks the entries ahead of it.
+## Running with the experiment launcher
+
+Add this top-level object to your experiment JSON and run `python3 experiments/run_experiment.py path/to/config.json` as usual.
+
+```json
+"protocol_trace": {
+  "sample_every": 16,
+  "max_events": 1000000
+}
+```
+
+The launcher enables tracing in the local build, ships the binaries through the existing deployment path, and passes the settings with each server and benchmark launch command. If the config pins `src_commit_hash`, point it at a revision containing the tracing code. Traces are collected alongside stdout and stderr in the experiment output directory. File names include the zero-based run index, so `out/*/*-trace-0.*.csv` selects the first run when the output directory is named `out`. Omit the `protocol_trace` object for a baseline build. An empty object enables tracing with the default settings.
+
+## Building and launching manually
+
+The default build compiles out the trace calls, buffers, and per-request trace fields. The enabled build takes monotonic timestamps and writes bounded records in memory. Sampling reduces the cost of collection. Finding an IOCL_CT operation's rank at POQ insertion walks the entries ahead of it.
 
 ```sh
 mkdir -p /tmp/iocl-trace-build
@@ -10,7 +25,7 @@ cmake --build . --target server -- -j8
 cmake --build . --target benchmark -- -j8
 ```
 
-Set these variables in the environment of each server and benchmark process you want to trace, including remote processes. Keep the regular workload and protocol flags. The parent directory for the prefix must exist on each host.
+For a manual launch, pass the runtime settings in the command that starts the process. Copying an executable transfers its tracing code. The launch command supplies the output location and sampling settings. The prefix's parent directory must exist on the machine running the process.
 
 ```sh
 export IOCL_TRACE_PREFIX=/tmp/my-run

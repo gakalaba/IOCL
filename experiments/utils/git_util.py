@@ -12,8 +12,10 @@ def compile_make(config):
     if not 'make_clean' in config or config['make_clean']:
         subprocess.call(["rm", "-r", build_path])
     os.makedirs(build_path, exist_ok=True)
-    subprocess.call(["cmake", ".."], cwd=build_path, env=e)
-    subprocess.call(["make", "-j", "8"], cwd=build_path, env=e)
+    trace_mode = 'ON' if config.get('protocol_trace') is not None else 'OFF'
+    subprocess.check_call(["cmake", "..", "-DENABLE_PROTOCOL_TRACE=" + trace_mode],
+                          cwd=build_path, env=e)
+    subprocess.check_call(["make", "-j", "8"], cwd=build_path, env=e)
     bin_path = os.path.join(config['src_directory'], 'bin')
     os.makedirs(bin_path, exist_ok=True)
     if 'make_collect_bins' in config:
@@ -66,8 +68,10 @@ def remake_binaries(config):
             checked_out = True
     else:
         config['src_commit_hash'] = current_branch
-    compile_make(config)
-    if checked_out:
-        checkout_commit(config['src_directory'], current_branch_short)
-    if not clean:
-        pop_stashed_changes(config['src_directory'])
+    try:
+        compile_make(config)
+    finally:
+        if checked_out:
+            checkout_commit(config['src_directory'], current_branch_short)
+        if not clean:
+            pop_stashed_changes(config['src_directory'])

@@ -1,11 +1,22 @@
 import collections
 import json
+import shlex
 import shutil
 
 from lib.experiment_codebase import *
 from utils.experiment_util import *
 from utils.remote_util import *
 MACHINE_CORE_COUNTER = {}
+
+def add_protocol_trace_env(config, command, stats_file):
+    settings = config.get('protocol_trace')
+    if settings is None:
+        return command
+    stem = os.path.splitext(stats_file)[0]
+    prefix = '-trace-'.join(stem.rsplit('-stats-', 1))
+    return 'env {} IOCL_TRACE_SAMPLE_EVERY={} IOCL_TRACE_MAX_EVENTS={} {}'.format(
+        shlex.quote('IOCL_TRACE_PREFIX=' + prefix),
+        settings.get('sample_every', 1), settings.get('max_events', 1000000), command)
 
 def next_core_for_machine(machine, core_list):
     """
@@ -164,6 +175,8 @@ class IOCLCodebase:
             all_cores = config["pin_client_processes"]  # e.g. [0,1,2,...,15]
             core = next_core_for_machine(client_host, all_cores)
             client_command = 'taskset -c %d %s' % (core, client_command)
+
+        client_command = add_protocol_trace_env(config, client_command, stats_file)
 
         if 'run_locally' in config and config['run_locally']:
             stdout_file = os.path.join(exp_directory,
@@ -391,6 +404,8 @@ class IOCLCodebase:
             all_cores = config["pin_server_processes"]  # e.g. [0,1,2,...,15]
             core = next_core_for_machine(machine, all_cores)
             replica_command = 'taskset -c %d %s' % (core, replica_command)
+
+        replica_command = add_protocol_trace_env(config, replica_command, stats_file)
 
         # Wrapping additional information around command
         if 'run_locally' in config and config['run_locally']:

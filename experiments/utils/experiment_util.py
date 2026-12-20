@@ -2,6 +2,7 @@ import json
 import time
 import concurrent.futures
 import os
+import shlex
 import sys
 import threading
 import traceback
@@ -48,8 +49,15 @@ def collect_exp_data(config, remote_exp_directory, local_directory_base, executo
 
     for client in config['clients']:
         client_host = get_client_host(config, client)
+        archive_options = {}
+        if config.get('protocol_trace') is not None:
+            archive_options = {
+                'tar_file': 'client-{}.tar'.format(client),
+                'file_filter': shlex.quote(client) + '-[0-9]*-*.*',
+            }
         download_futures.append(executor.submit(copy_remote_directory_to_local, os.path.join(
-            local_directory_base, client), config['emulab_user'], client_host, remote_directory))
+            local_directory_base, client), config['emulab_user'], client_host, remote_directory,
+            **archive_options))
     return download_futures
 
 
@@ -149,7 +157,8 @@ def start_clients(config, local_exp_directory, remote_exp_directory, run):
         client = config["clients"][i]
         if is_exp_local(config):
             os.makedirs(os.path.join(local_exp_directory,
-                                     config["out_directory_name"], client))
+                                     config["out_directory_name"], client),
+                        exist_ok=True)
 
         client_host = get_client_host(config, client)
         appended_client_commands = ""
@@ -222,6 +231,8 @@ def start_servers(config, local_exp_directory, remote_exp_directory, run):
             shard_idx += 1
 
     for idx, cmd in start_commands.items():
+        if config.get('protocol_trace') is not None:
+            cmd += ' & wait'
         if is_exp_remote(config):
             server_host = get_server_host(config, idx)
             server_threads.append(run_remote_command_async(cmd,
@@ -407,17 +418,14 @@ def get_local_path_to_bins(config):
     return os.path.join(config['src_directory'], config['bin_directory_name'])
 
 
-def copy_binaries_to_nfs(config, executor):
-    if 'remade_binaries' not in SERVERS_SETUP:
-        remake_binaries(config)
-        SERVERS_SETUP['remade_binaries'] = True
+def copy_binaries_to_nfs(config, executor, binaries_rebuilt):
     nfs_enabled = not 'remote_bin_directory_nfs_enabled' in config or config[
         'remote_bin_directory_nfs_enabled']
     n = 1 if nfs_enabled else len(config['server_names'])
     futures = []
     for i in range(n):
         server_host = get_server_host(config, i)
-        if server_host not in SERVERS_SETUP:
+        if binaries_rebuilt or server_host not in SERVERS_SETUP:
             futures.append(executor.submit(copy_path_to_remote_host,
                                            os.path.join(config['src_directory'],
                                                         config['bin_directory_name']), config['emulab_user'],
@@ -425,7 +433,7 @@ def copy_binaries_to_nfs(config, executor):
     if not nfs_enabled:
         for client in config['clients']:
             client_host = get_client_host(config, client)
-            if client_host not in SERVERS_SETUP:
+            if binaries_rebuilt or client_host not in SERVERS_SETUP:
                 futures.append(executor.submit(copy_path_to_remote_host,
                                                os.path.join(config['src_directory'],
                                                             config['bin_directory_name']), config['emulab_user'],
@@ -444,6 +452,15 @@ def is_exp_remote(config):
 def run_experiment(config_file, client_config_idx, executor):
     with open(config_file) as f:
         config = json.load(f)
+        trace_settings = config.get('protocol_trace')
+        trace_enabled = trace_settings is not None
+        if trace_enabled:
+            if not isinstance(trace_settings, dict):
+                raise ValueError('protocol_trace must be an object')
+            for field in ('sample_every', 'max_events'):
+                value = trace_settings.get(field, 1)
+                if type(value) is not int or value <= 0:
+                    raise ValueError('protocol_trace.{} must be a positive integer'.format(field))
         if not 'server_regions' in config:
             config['server_regions'] = {}
             for server_name in config['server_names']:
@@ -466,11 +483,12 @@ def run_experiment(config_file, client_config_idx, executor):
             setup_delays(config, wan, executor)
         kill_clients(config, executor)
         kill_servers(config, executor)
-        if 'remade_binaries' not in SERVERS_SETUP:
+        binaries_rebuilt = SERVERS_SETUP.get('binary_trace_mode') != trace_enabled
+        if binaries_rebuilt:
             remake_binaries(config)
-            SERVERS_SETUP['remade_binaries'] = True
+            SERVERS_SETUP['binary_trace_mode'] = trace_enabled
         if is_exp_remote(config):
-            copy_binaries_to_nfs(config, executor)
+            copy_binaries_to_nfs(config, executor, binaries_rebuilt)
         setup_nodes(config)
         local_exp_directory = prepare_local_exp_directory(config, config_file)
         local_out_directory = os.path.join(local_exp_directory,
@@ -519,8 +537,12 @@ def run_experiment(config_file, client_config_idx, executor):
             kill_clients(config, executor)
             time.sleep(1)
             kill_servers(config, executor, ' -15')
-            for server_thread in server_threads:
-                server_thread.terminate()
+            if trace_enabled:
+                for server_thread in server_threads:
+                    server_thread.wait()
+            else:
+                for server_thread in server_threads:
+                    server_thread.terminate()
             if is_using_master(config):
                 master_thread.terminate()
                 kill_master(config, remote_exp_directory)
