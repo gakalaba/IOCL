@@ -122,6 +122,10 @@ private:
         Latency_Frame_t *lat() { return &lat_; }
 
         uint64_t n_attempts() const { return n_attempts_; }
+#ifdef ENABLE_PROTOCOL_TRACE
+        uint64_t trace_root = 0;
+        bool trace_selected = false;
+#endif
 
         uint64_t op_index() const { return op_index_; }
         void incr_op_index() { op_index_++; }
@@ -165,6 +169,9 @@ private:
         std::size_t current_client_txn_count_;
     };
 
+#ifdef ENABLE_PROTOCOL_TRACE
+    void TraceBegin(SessionState &ss);
+#endif
     void ExecuteAbort(const uint64_t session_id, transaction_status_t status);
 
     void SendNextInSession(const uint64_t session_id);

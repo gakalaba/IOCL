@@ -259,6 +259,10 @@ namespace strongstore
             bool in_use = false;
             op_callback ocb;
             std::vector<std::pair<uint64_t, uint32_t>> pred_list;
+#ifdef ENABLE_PROTOCOL_TRACE
+            bool trace_selected = false;
+            uint64_t trace_tag = 0;
+#endif
         };
         std::vector<PendingReplySlot> slots_;
 

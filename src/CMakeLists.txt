@@ -7,6 +7,11 @@ project(TAPIR VERSION 1.0)
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
+option(ENABLE_PROTOCOL_TRACE "Compile in IOCL_CT and Spanner benchmark tracing" OFF)
+if(ENABLE_PROTOCOL_TRACE)
+    add_definitions(-DENABLE_PROTOCOL_TRACE)
+endif()
+
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake")
 
 # add_compile_options(-Wall -Wextra -pedantic)

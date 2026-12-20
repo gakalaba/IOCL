@@ -123,6 +123,9 @@ namespace strongstore
         {
         public:
             Lock();
+#ifdef ENABLE_PROTOCOL_TRACE
+            size_t WaiterCount() const { return waiters_.size(); }
+#endif
 
             int TryAcquireReadLock(uint64_t requester, const Timestamp &ts,
                                    std::unordered_set<uint64_t> &wound);

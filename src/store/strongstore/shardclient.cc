@@ -26,6 +26,7 @@
  *
  **********************************************************************/
 #include "store/strongstore/shardclient.h"
+#include "lib/protocol_trace.h"
 #include "store/common/iocl_utils.h"
 
 #include "lib/configuration.h"
@@ -326,6 +327,15 @@ namespace strongstore
             op_.set_intkey(std::stoull(key)); // for iocl optimization
             Debug("     --->The shard tag is %lu", myshardtag);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+            pendingOp.trace_tag = myshardtag;
+            pendingOp.trace_selected = protocol_trace::Selected(myshardtag);
+            if (pendingOp.trace_selected) {
+                protocol_trace::Record(myshardtag, protocol_trace::Event::IOCL_CLIENT_SEND,
+                                       shard_idx_, app_request_id, op_.kv().op());
+            }
+#endif
+
             // Construct predecessor list and Issue coordination requests
             replication::SuccessorRequestMessage coordReqMsg;
             coordReqMsg.set_s(myshardtag); // my shard tag
@@ -364,6 +374,13 @@ namespace strongstore
         auto &pendingOp = slots_[idx];
         ASSERT(pendingOp.in_use);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (pendingOp.trace_selected) {
+            protocol_trace::Record(pendingOp.trace_tag, protocol_trace::Event::IOCL_CLIENT_REPLY,
+                                   shard_idx_, status);
+            pendingOp.trace_selected = false;
+        }
+#endif
         op_callback ocb = std::move(pendingOp.ocb); // wrapped in move to make efficient
 
         ocb(status, retval, pendingOp.pred_list);

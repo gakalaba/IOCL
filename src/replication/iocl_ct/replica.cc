@@ -33,10 +33,12 @@
 #include "replication/common/replica.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include "lib/assert.h"
 #include "lib/configuration.h"
 #include "lib/message.h"
+#include "lib/protocol_trace.h"
 #include "lib/transport.h"
 #include "replication/iocl_ct/replica.h"
 #include "replication/iocl_ct/iocl_ct-proto.pb.h"
@@ -221,6 +223,15 @@ namespace replication
                     /* Execute it */
                     ReplicaUpcall(entry->request);
                 } else {
+#ifdef ENABLE_PROTOCOL_TRACE
+                    if (protocol_trace::Selected(entry->myShardTag)) {
+                        const auto pending = perKeySubLogs.find(entry->intkey);
+                        const size_t ahead = pending == perKeySubLogs.end() ? 0 :
+                            pending->second.ops.size() - pending->second.head;
+                        protocol_trace::Record(entry->myShardTag, protocol_trace::Event::IOCL_REPLICATED,
+                                               entry->final_ack_count, ahead, entry->canAck);
+                    }
+#endif
                     /* If there are other ops that haven't received their
                     N final ACKs, then this op must block behind them.
                     Similarly, if there is no sublog, but this op hasn't
@@ -234,6 +245,9 @@ namespace replication
                         sublog.ops.push_back(lastCommitted);
                     } else {
                         /* Execute it */
+#ifdef ENABLE_PROTOCOL_TRACE
+                        RECORD_PROTOCOL_EVENT(entry->myShardTag, IOCL_EXECUTE, 0);
+#endif
                         ReplicaUpcall(entry->request);
                     }
                 }
@@ -647,6 +661,9 @@ namespace replication
             uint64_t intkey = msg.intkey();
             uint16_t num_predecessors = msg.predlist().size();
             uint32_t idx = entryStore.size();
+#ifdef ENABLE_PROTOCOL_TRACE
+            RECORD_PROTOCOL_EVENT(shardtag, IOCL_ARRIVE, intkey, num_predecessors, view);
+#endif
             entryStore.emplace_back(v, IOCL_STATE_ARRIVED, std::move(msg), shardtag, intkey, num_predecessors);
             IoclEntry &entry = Entry(idx);
             // ASSERT(entry.viewstamp.opnum - 1 == idx);
@@ -685,6 +702,14 @@ namespace replication
                 outstandingCoordinationFinals.erase(fit);
             }
 
+#ifdef ENABLE_PROTOCOL_TRACE
+            if (entry.ACKs == entry.num_predecessors) {
+                RECORD_PROTOCOL_EVENT(shardtag, IOCL_FIRST_ACKS, 0);
+            }
+            if (entry.final_ack_count == entry.num_predecessors) {
+                RECORD_PROTOCOL_EVENT(shardtag, IOCL_FINAL_ACKS, 0);
+            }
+#endif
             if (lastUnorderedOp - lastUnorderedBatchEnd + 1 > batchSize)
             {
                 CloseUnorderedBatch();
@@ -739,6 +764,9 @@ namespace replication
                 /* Remove from sublog */
                 sublog.head++;
                 /* Execute it */
+#ifdef ENABLE_PROTOCOL_TRACE
+                RECORD_PROTOCOL_EVENT(head_entry->myShardTag, IOCL_EXECUTE, 1);
+#endif
                 ReplicaUpcall(head_entry->request);
             }
             if (sublog.head == sublog.ops.size()) {
@@ -768,6 +796,12 @@ namespace replication
                 const SuccessorKey &succ = kv.first;
                 SuccessorInfo &succ_info = kv.second;
                 if (!succ_info.final_sent) {
+#ifdef ENABLE_PROTOCOL_TRACE
+                    if (protocol_trace::Selected(entry.myShardTag) || protocol_trace::Selected(succ.s_shardtag)) {
+                        protocol_trace::Record(succ.s_shardtag, protocol_trace::Event::IOCL_FINAL_SEND,
+                                               succ.s_shardidx, entry.myShardTag, succ_info.predidx);
+                    }
+#endif
                     SendFinalAck(succ, succ_info);
                 }
             }
@@ -787,6 +821,11 @@ namespace replication
 
             /* Only the head can send FinalAcks while the key has waiters. */
             auto queue = fackSendQ.find(entry.intkey);
+#ifdef ENABLE_PROTOCOL_TRACE
+            const size_t ahead = queue == fackSendQ.end() ? 0 : queue->second.size();
+            const bool willQueue = ahead != 0 || entry.final_ack_count != entry.num_predecessors;
+            RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_ORDERED, lastOp, ahead, ahead + willQueue);
+#endif
             if (queue != fackSendQ.end()) {
                 /* A prefix on the same key already exists in fackSendQ[K], so enqueue this operation */
                 ASSERT(!queue->second.empty());
@@ -796,6 +835,9 @@ namespace replication
                 ASSERT(Entry(queue->second.front()).canAck);
                 queue->second.push_back(idx);
             } else {
+#ifdef ENABLE_PROTOCOL_TRACE
+                RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_CAN_ACK, 0, entry.successors.size());
+#endif
                 EnableFinalAcks(entry);
                 if (entry.final_ack_count != entry.num_predecessors) {
                     fackSendQ[entry.intkey].push_back(idx);
@@ -859,7 +901,17 @@ namespace replication
             // Make sure we are inserting, NOT reinserting
             // ASSERT(it->second.find(idx) == it->second.end());
             // N*LogN insertion into the subqueue
+#ifdef ENABLE_PROTOCOL_TRACE
+            const auto inserted = it->second.insert(idx);
+            const auto &entry = Entry(idx);
+            if (inserted.second && protocol_trace::Selected(entry.myShardTag)) {
+                const auto ahead = std::distance(it->second.begin(), inserted.first);
+                protocol_trace::Record(entry.myShardTag, protocol_trace::Event::IOCL_POQ_ENTER,
+                                       it->second.size(), ahead, entry.ACKs);
+            }
+#else
             it->second.insert(idx);
+#endif
             // PrintSubqueue(intkey);
             // Each subqueue sorts by EntryReadyCompareIdx which compares
             // by finalTs. it finds finalTs = entryStore[idx].finalTs
@@ -912,6 +964,9 @@ namespace replication
                     IoclEntry &entry = Entry(i-1);
                     /* Progress state to Persisted */
                     entry.state = IOCL_STATE_PERSISTED;
+#ifdef ENABLE_PROTOCOL_TRACE
+                    RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_PERSIST, entry.ACKs);
+#endif
 
                     /* Assign Arrival Timestamp */
                     auto ts_it = lastReadyTS.find(entry.intkey);
@@ -954,6 +1009,9 @@ namespace replication
                         lastReadyTS[entry.intkey] = std::max(lastReadyTS[entry.intkey], entry.finalTs + 1);
                         /* Assign it ready state */
                         entry.state = IOCL_STATE_READY;
+#ifdef ENABLE_PROTOCOL_TRACE
+                        RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_READY, 0);
+#endif
                     }
                     auto sq_it = perKeySubqueues.find(entry.intkey);
                     bool subqueue_exists = (sq_it != perKeySubqueues.end());
@@ -1328,6 +1386,11 @@ namespace replication
                         msg.predidx(), entry.myShardTag);
                 return;
             }
+#ifdef ENABLE_PROTOCOL_TRACE
+            if (entry.final_ack_count == entry.num_predecessors) {
+                RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_FINAL_ACKS, 1, msg.predidx());
+            }
+#endif
             /* Optimization to return early */
             if (entry.final_ack_count != entry.num_predecessors || !entry.canAck) {
                 return;
@@ -1356,6 +1419,10 @@ namespace replication
                     IoclEntry *next_hd = &Entry(waiters.front());
                     ASSERT(!next_hd->canAck);
                     /* Next head gets canAck = true and sends finalAcks to all successors */
+#ifdef ENABLE_PROTOCOL_TRACE
+                    RECORD_PROTOCOL_EVENT(next_hd->myShardTag, IOCL_CAN_ACK, 1,
+                                          next_hd->successors.size(), waiters.size());
+#endif
                     EnableFinalAcks(*next_hd);
                     hd = next_hd;
                 }
@@ -1411,6 +1478,12 @@ namespace replication
             // }
             /* Send finalAcks to successors if canAck = true: the entry is in the log and the same-key log prefix all received their predecessor finalAcks */
             if (entry.canAck) {
+#ifdef ENABLE_PROTOCOL_TRACE
+                if (protocol_trace::Selected(entry.myShardTag) || protocol_trace::Selected(succ.s_shardtag)) {
+                    protocol_trace::Record(succ.s_shardtag, protocol_trace::Event::IOCL_FINAL_SEND_LATE,
+                                           succ.s_shardidx, entry.myShardTag, succ_it->second.predidx);
+                }
+#endif
                 SendFinalAck(succ, succ_it->second);
             }
 
@@ -1423,6 +1496,9 @@ namespace replication
             // NOTE the shardidx is int32
             auto it = shardtagToEntryIdx.find(msg.s());
             if (it == shardtagToEntryIdx.end()) {
+#ifdef ENABLE_PROTOCOL_TRACE
+                RECORD_PROTOCOL_EVENT(msg.s(), IOCL_EARLY_FIRST_ACK, msg.predidx());
+#endif
                 std::vector<outCoordResp> &vec = outstandingCoordinationResps[msg.s()];
                 outCoordResp ocr{msg.arrivalts(), static_cast<uint16_t>(msg.predidx())};
                 vec.emplace_back(ocr);
@@ -1446,6 +1522,11 @@ namespace replication
             entry.predArrivalTs_reply_mask |= bit;
             entry.predecessorArrivalTs[msg.predidx()] = msg.arrivalts();
             entry.ACKs++;
+#ifdef ENABLE_PROTOCOL_TRACE
+            if (entry.ACKs == entry.num_predecessors) {
+                RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_FIRST_ACKS, 1, msg.predidx());
+            }
+#endif
             // ASSERT(__builtin_popcountll(entry.predArrivalTs_reply_mask) == entry.ACKs);
             // Might remove this for dedup
             // ASSERT(entry.state == IOCL_STATE_ARRIVED || entry.state == IOCL_STATE_PERSISTED);
@@ -1465,6 +1546,9 @@ namespace replication
                 lastReadyTS[entry.intkey] = std::max(lastReadyTS[entry.intkey], entry.finalTs + 1);
                 /* Assign it ready state */
                 entry.state = IOCL_STATE_READY;
+#ifdef ENABLE_PROTOCOL_TRACE
+                RECORD_PROTOCOL_EVENT(entry.myShardTag, IOCL_READY, 1);
+#endif
                 // ASSERT(old_finalTs <= entry.finalTs);
                 // Reinsert
                 it->second.insert(idx);
@@ -1928,25 +2012,7 @@ namespace replication
 
         void IOCL_CTReplica::Close()
         {
-            Debug("IOCL_CTReplica::Close called, closing batch if any");
-            std::cerr << "==== IOCL Per-Key Queue Length Dump ====\n";
-
-            for (const auto &kv : perKeyQueueLengths) {
-                uint64_t key = kv.first;
-                const std::vector<size_t> &lens = kv.second;
-
-                std::cerr << "key=" << key << ": [";
-
-                for (size_t i = 0; i < lens.size(); ++i) {
-                    std::cerr << lens[i];
-                    if (i + 1 < lens.size()) {
-                        std::cerr << ",";
-                    }
-                }
-                std::cerr << "]\n";
-            }
-
-            std::cerr << "==== End of Dump ====\n";
+            Debug("IOCL_CTReplica::Close called");
         }
 
     } // namespace iocl_ct

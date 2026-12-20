@@ -36,6 +36,7 @@
 
 #include "lib/latency.h"
 #include "lib/message.h"
+#include "lib/protocol_trace.h"
 #include "lib/timeval.h"
 #include "lib/transport.h"
 #include "store/strongstore/client.h"
@@ -134,6 +135,9 @@ void BenchmarkClient::SendNext()
     _Latency_StartRec(ss.lat());
 
     client_->Begin(session);
+#ifdef ENABLE_PROTOCOL_TRACE
+    TraceBegin(ss);
+#endif
     ExecuteNextOperation(sid);
 
     // If we were running Open loop clients, could issue next transaction here
@@ -198,6 +202,9 @@ void BenchmarkClient::SendNextInSession(const uint64_t session_id)
 
     _Latency_StartRec(ss.lat());
     client_->Begin(session);
+#ifdef ENABLE_PROTOCOL_TRACE
+    TraceBegin(ss);
+#endif
     ExecuteNextOperation(session_id);
 }
 
@@ -562,6 +569,25 @@ void BenchmarkClient::AbortTimeout()
     Warning("Abort timed out :(");
 }
 
+#ifdef ENABLE_PROTOCOL_TRACE
+void BenchmarkClient::TraceBegin(SessionState &ss)
+{
+    if (!protocol_trace::Enabled() || !dynamic_cast<strongstore::Client *>(client_)) {
+        return;
+    }
+    const auto &session = static_cast<const strongstore::StrongSession &>(ss.session());
+    const uint64_t attempt = session.transaction_id();
+    if (ss.n_attempts() == 1) {
+        ss.trace_root = attempt;
+        ss.trace_selected = protocol_trace::Selected(attempt);
+    }
+    if (ss.trace_selected) {
+        protocol_trace::Record(ss.trace_root, protocol_trace::Event::SPANNER_BEGIN,
+                               attempt, ss.n_attempts(), GetBenchState());
+    }
+}
+#endif
+
 void BenchmarkClient::ExecuteCallback(uint64_t session_id,
                                       transaction_status_t result)
 {
@@ -573,6 +599,13 @@ void BenchmarkClient::ExecuteCallback(uint64_t session_id,
     // auto transaction = ss.transaction();
     // auto &ttype = transaction->GetTransactionType();
     auto n_attempts = ss.n_attempts();
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (ss.trace_selected) {
+        auto &session = static_cast<strongstore::StrongSession &>(ss.session());
+        protocol_trace::Record(ss.trace_root, protocol_trace::Event::SPANNER_ATTEMPT,
+                               session.transaction_id(), n_attempts, result);
+    }
+#endif
 
     if (result == COMMITTED || result == ABORTED_USER ||
         (maxAttempts != -1 && n_attempts >= static_cast<uint64_t>(maxAttempts)) ||
@@ -643,15 +676,30 @@ void BenchmarkClient::ExecuteCallback(uint64_t session_id,
                 Debug("Backing off for %lu us: %lu", backoff, n_attempts);
             }
 
+#ifdef ENABLE_PROTOCOL_TRACE
+            if (ss.trace_selected) {
+                protocol_trace::Record(ss.trace_root, protocol_trace::Event::SPANNER_RETRY_WAIT,
+                                       n_attempts, backoff);
+            }
+#endif
             transport_.TimerMicro(backoff, [this, session_id]
                                   {
                 auto search = session_states_.find(session_id);
                 ASSERT(search != session_states_.end());
 
                 auto &ss = search->second;
+#ifdef ENABLE_PROTOCOL_TRACE
+                if (ss.trace_selected) {
+                    protocol_trace::Record(ss.trace_root, protocol_trace::Event::SPANNER_RETRY_START,
+                                           ss.n_attempts());
+                }
+#endif
                 ss.retry_transaction();
 
                 client_->Retry(ss.session());
+#ifdef ENABLE_PROTOCOL_TRACE
+                TraceBegin(ss);
+#endif
                 ExecuteNextOperation(session_id);});
         }
     }
@@ -659,6 +707,11 @@ void BenchmarkClient::ExecuteCallback(uint64_t session_id,
 
 void BenchmarkClient::WarmupDone()
 {
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (protocol_trace::Enabled()) {
+        protocol_trace::Record(client_id_, protocol_trace::Event::BENCH_PHASE, MEASURE);
+    }
+#endif
     started = true;
     Notice("Completed warmup period of %d seconds with %d requests", warmupSec, n);
     n = 0;
@@ -756,6 +809,12 @@ void BenchmarkClient::OnReply(uint64_t transaction_id, int result, bool erase_se
     auto transaction = ss.transaction();
     auto appreq = ss.apprequest();
     auto lat = ss.lat();
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (ss.trace_selected) {
+        protocol_trace::Record(ss.trace_root, protocol_trace::Event::SPANNER_FINISH,
+                               ss.n_attempts(), result, GetBenchState());
+    }
+#endif
 
     if (started)
     {
@@ -847,6 +906,11 @@ BenchmarkClient::BenchState BenchmarkClient::GetBenchState() const
 
 void BenchmarkClient::Finish()
 {
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (protocol_trace::Enabled()) {
+        protocol_trace::Record(client_id_, protocol_trace::Event::BENCH_PHASE, COOL_DOWN);
+    }
+#endif
     gettimeofday(&endTime, NULL);
     struct timeval diff = timeval_sub(endTime, startMeasureTime);
 

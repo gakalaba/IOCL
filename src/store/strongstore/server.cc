@@ -30,6 +30,7 @@
  *
  **********************************************************************/
 #include "store/strongstore/server.h"
+#include "lib/protocol_trace.h"
 
 #include <algorithm>
 #include <functional>
@@ -357,6 +358,12 @@ namespace strongstore
 
     void Server::HandleSendOperation(const TransportAddress &remote, replication::LinearizeableOperation &msg)
     {
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (msg.has_shardtag()) {
+            RECORD_PROTOCOL_EVENT(msg.shardtag(), IOCL_INGRESS, msg.intkey(),
+                                  msg.predlist_size(), msg.rid().client_id());
+        }
+#endif
         // Debug("Calling HandleSendOperation! with msg.op = %s, msg.key = %s, msg.value = %s", msg.op().c_str(), msg.key().c_str(), msg.value().c_str());
         Debug("Calling HandleSendOperation! with msg.req_id = %lu", msg.rid().client_req_id());
 

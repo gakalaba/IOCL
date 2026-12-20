@@ -238,7 +238,6 @@ namespace replication
             ska::flat_hash_map<uint64_t, std::vector<outCoordReq>> outstandingCoordinationReqs;
             ska::flat_hash_map<uint64_t, std::vector<outCoordResp>> outstandingCoordinationResps;
             ska::flat_hash_map<uint64_t, uint64_t> outstandingCoordinationFinals;
-            std::unordered_map<uint64_t, std::vector<size_t>> perKeyQueueLengths;
 
             // struct ClientTableEntry
             // {

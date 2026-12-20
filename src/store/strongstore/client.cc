@@ -26,6 +26,7 @@
  *
  **********************************************************************/
 #include "store/strongstore/client.h"
+#include "lib/protocol_trace.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -529,6 +530,11 @@ namespace strongstore
 
         // Contact the appropriate shard to get the value.
         int i = (*part_)(key, nshards_, -1, session.participants());
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (replication_proto_ == PROTO_STRONG && protocol_trace::Selected(session.trace_root_)) {
+            protocol_trace::Record(tid, protocol_trace::Event::SPANNER_TOUCH, i, 0, session.trace_root_, &key);
+        }
+#endif
 
         session.set_getting(i);
 
@@ -587,6 +593,11 @@ namespace strongstore
 
         // Contact the appropriate shard to get the value.
         int i = (*part_)(key, nshards_, -1, session.participants());
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (replication_proto_ == PROTO_STRONG && protocol_trace::Selected(session.trace_root_)) {
+            protocol_trace::Record(tid, protocol_trace::Event::SPANNER_TOUCH, i, 1, session.trace_root_, &key);
+        }
+#endif
         Debug("GET FOR UPDATE [%lu : %s] going to shard %d", tid, key.c_str(), i);
 
         session.set_getting(i);
@@ -649,6 +660,11 @@ namespace strongstore
 
         // Contact the appropriate shard to set the value.
         int i = (*part_)(key, nshards_, -1, session.participants());
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (replication_proto_ == PROTO_STRONG && protocol_trace::Selected(session.trace_root_)) {
+            protocol_trace::Record(tid, protocol_trace::Event::SPANNER_TOUCH, i, 2, session.trace_root_, &key);
+        }
+#endif
 
         session.set_putting(i);
 
@@ -920,6 +936,11 @@ namespace strongstore
         for (auto &key : keys)
         {
             int i = (*part_)(key, nshards_, -1, participants);
+#ifdef ENABLE_PROTOCOL_TRACE
+            if (replication_proto_ == PROTO_STRONG && protocol_trace::Selected(session.trace_root_)) {
+                protocol_trace::Record(tid, protocol_trace::Event::SPANNER_TOUCH, i, 3, session.trace_root_, &key);
+            }
+#endif
             sharded_keys[i].push_back(key);
             session.add_participant(i);
         }

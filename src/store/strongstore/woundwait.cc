@@ -26,6 +26,7 @@
  *
  **********************************************************************/
 #include "store/strongstore/woundwait.h"
+#include "lib/protocol_trace.h"
 
 #include <algorithm>
 
@@ -591,6 +592,11 @@ namespace strongstore
         Debug("[%lu] Lock for Read: %s", requester, lock.c_str());
 
         int ret = l.TryAcquireReadLock(requester, ts, wound);
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (ret == REPLY_WAIT) {
+            RECORD_PROTOCOL_EVENT(requester, SPANNER_LOCK_WAIT, l.WaiterCount(), 0, 0, &lock);
+        }
+#endif
 
         return ret;
     }
@@ -604,6 +610,11 @@ namespace strongstore
         Debug("[%lu] Lock for Write on key: %s", requester, lock.c_str());
 
         int ret = l.TryAcquireWriteLock(requester, ts, wound);
+#ifdef ENABLE_PROTOCOL_TRACE
+        if (ret == REPLY_WAIT) {
+            RECORD_PROTOCOL_EVENT(requester, SPANNER_LOCK_WAIT, l.WaiterCount(), 1, 0, &lock);
+        }
+#endif
 
         return ret;
     }

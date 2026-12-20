@@ -33,6 +33,7 @@
 #include <csignal>
 
 #include "lib/io_utils.h"
+#include "lib/protocol_trace.h"
 #include "lib/tcptransport.h"
 #include "lib/transport.h"
 #include "lib/udptransport.h"
@@ -202,6 +203,10 @@ TransportReceiver *replica = nullptr;
 Partitioner *part = nullptr;
 
 void Cleanup(int signal);
+#ifdef ENABLE_PROTOCOL_TRACE
+volatile std::sig_atomic_t traceShutdownSignal = 0;
+volatile std::sig_atomic_t deferTraceShutdown = 0;
+#endif
 
 int main(int argc, char **argv)
 {
@@ -528,6 +533,14 @@ int main(int argc, char **argv)
     }
     Debug("Created replica");
 
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (proto == PROTO_IOCL_CT || (proto == PROTO_STRONG && FLAGS_replica_idx == 0)) {
+        protocol_trace::Init(FLAGS_protocol + "-server-" + std::to_string(FLAGS_group_idx) +
+                             "-" + std::to_string(FLAGS_replica_idx),
+                             FLAGS_group_idx, FLAGS_replica_idx);
+        deferTraceShutdown = protocol_trace::Enabled();
+    }
+#endif
     std::signal(SIGKILL, Cleanup);
     std::signal(SIGTERM, Cleanup);
     std::signal(SIGINT, Cleanup);
@@ -536,6 +549,13 @@ int main(int argc, char **argv)
     tport->Run();
     CALLGRIND_STOP_INSTRUMENTATION;
     CALLGRIND_DUMP_STATS;
+#ifdef ENABLE_PROTOCOL_TRACE
+    protocol_trace::Flush();
+    deferTraceShutdown = false;
+    if (traceShutdownSignal != 0) {
+        Cleanup(traceShutdownSignal);
+    }
+#endif
 
     if (FLAGS_stats_file.size() > 0)
     {
@@ -549,8 +569,20 @@ int main(int argc, char **argv)
 
 void Cleanup(int signal)
 {
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (deferTraceShutdown) {
+        traceShutdownSignal = signal;
+        tport->Stop();
+        return;
+    }
+#endif
     Notice("Gracefully exiting after signal %d.", signal);
-    tport->Stop();
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (traceShutdownSignal == 0)
+#endif
+    {
+        tport->Stop();
+    }
     if (FLAGS_stats_file.size() > 0)
     {
         Notice("Disabled debug stats for now, not exporting to %s.", FLAGS_stats_file.c_str());

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "lib/latency.h"
+#include "lib/protocol_trace.h"
 #include "lib/tcptransport.h"
 #include "lib/timeval.h"
 #include "store/benchmark/async/bench_client.h"
@@ -847,10 +848,18 @@ int main(int argc, char **argv)
     std::signal(SIGTERM, Signal);
     std::signal(SIGINT, Signal);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+    if (mode == strongstore::PROTO_STRONG || mode == strongstore::PROTO_IOCL_CT) {
+        protocol_trace::Init(FLAGS_protocol_mode + "-client");
+    }
+#endif
     CALLGRIND_START_INSTRUMENTATION;
     tport->Run();
     CALLGRIND_STOP_INSTRUMENTATION;
     CALLGRIND_DUMP_STATS;
+#ifdef ENABLE_PROTOCOL_TRACE
+    protocol_trace::Flush();
+#endif
 
     Notice("Cleaning up after experiment.");
 

@@ -26,6 +26,7 @@
  *
  **********************************************************************/
 #include "store/strongstore/transactionstore.h"
+#include "lib/protocol_trace.h"
 
 #include <algorithm>
 
@@ -143,6 +144,9 @@ namespace strongstore
 
     void TransactionStore::AbortTombstone(uint64_t transaction_id)
     {
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_ABORT, NOT_FOUND);
+#endif
         aborted_.insert(transaction_id);
     }
 
@@ -225,6 +229,9 @@ namespace strongstore
         ASSERT(pt.state() == READING ||
                pt.state() == READ_WAIT);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_ABORT, pt.state());
+#endif
         pending_rw_slots_->FreeByKey(transaction_id);
         pt.clear();
         aborted_.insert(transaction_id);
@@ -265,12 +272,18 @@ namespace strongstore
         ASSERT(parallel_get.state == READING);
         parallel_get.state = READ_WAIT;
         pt.n_waiting_gets_++;
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_GET_WAIT, idx, pt.n_waiting_gets_, 0, &parallel_get.key);
+#endif
     }
 
     TransactionState TransactionStore::ContinueGet(uint64_t transaction_id, size_t idx)
     {
         if (aborted_.count(transaction_id) > 0)
         {
+#ifdef ENABLE_PROTOCOL_TRACE
+            RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_GET_ABORT, idx);
+#endif
             return ABORTED;
         }
         PendingRWTransaction &pt = pending_rw_slots_->GetByKey(transaction_id);
@@ -279,6 +292,9 @@ namespace strongstore
         ASSERT(parallel_get.state == READ_WAIT);
         parallel_get.state = READING;
         pt.n_waiting_gets_--;
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_GET_RESUME, idx, pt.n_waiting_gets_);
+#endif
         return parallel_get.state;
     }
 
@@ -309,6 +325,9 @@ namespace strongstore
         PendingRWTransaction &pt = pending_rw_slots_->GetByKey(transaction_id);
         ASSERT(pt.state() == PREPARING);
         pt.FinishCoordinatorPrepare(prepare_ts);
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_PREPARE_ACQUIRED, 1);
+#endif
     }
 
     TransactionState TransactionStore::StartParticipantPrepare(uint64_t transaction_id, int coordinator,
@@ -337,6 +356,9 @@ namespace strongstore
         ASSERT(pt.state() == PREPARING);
 
         pt.SetParticipantPrepareTimestamp(prepare_ts);
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_PREPARE_ACQUIRED, 0);
+#endif
     }
 
     TransactionState TransactionStore::FinishParticipantPrepare(uint64_t transaction_id)
@@ -474,6 +496,9 @@ namespace strongstore
                pt.state() == PREPARE_WAIT ||
                pt.state() == WAIT_PARTICIPANTS);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_ABORT, pt.state());
+#endif
         pending_rw_slots_->FreeByKey(transaction_id);
         pt.clear();
         aborted_.insert(transaction_id);
@@ -486,6 +511,9 @@ namespace strongstore
         ASSERT(pt.wait_start() == 0);
 
         pt.set_state(PREPARE_WAIT);
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_PREPARE_WAIT, 0);
+#endif
         pt.set_wait_start(tt_.Now().mid());
     }
 
@@ -500,6 +528,9 @@ namespace strongstore
         if (pt.state() == PREPARE_WAIT)
         {
             pt.set_state(PREPARING);
+#ifdef ENABLE_PROTOCOL_TRACE
+            RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_PREPARE_RECHECK, 0);
+#endif
 
             uint64_t diff = tt_.Now().mid() - pt.wait_start();
             pt.advance_nonblock_ts(diff);
@@ -543,6 +574,9 @@ namespace strongstore
         PendingRWTransaction &pt = pending_rw_slots_->GetByKey(transaction_id);
         ASSERT(pt.state() == COMMITTING);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_COMMIT, 0);
+#endif
         pending_rw_slots_->FreeByKey(transaction_id);
         pt.clear();
         committed_.insert(transaction_id);
@@ -555,6 +589,9 @@ namespace strongstore
                pt.state() != COMMITTED &&
                pt.state() != ABORTED);
 
+#ifdef ENABLE_PROTOCOL_TRACE
+        RECORD_PROTOCOL_EVENT(transaction_id, SPANNER_ABORT, pt.state());
+#endif
         pending_rw_slots_->FreeByKey(transaction_id); // delete the underlying transaction object
         pt.clear();
         aborted_.insert(transaction_id);

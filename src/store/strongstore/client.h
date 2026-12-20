@@ -89,6 +89,9 @@ namespace strongstore
         void start_transaction(uint64_t transaction_id, const Timestamp &start_ts)
         {
             transaction_id_ = transaction_id;
+#ifdef ENABLE_PROTOCOL_TRACE
+            trace_root_ = transaction_id;
+#endif
             start_ts_ = start_ts;
             participants_.clear();
             parallel_gets_participants_.clear();
@@ -170,6 +173,9 @@ namespace strongstore
 
     private:
         uint64_t transaction_id_;
+#ifdef ENABLE_PROTOCOL_TRACE
+        uint64_t trace_root_ = 0;
+#endif
         uint64_t apprequest_id_;
         Timestamp start_ts_;
         Timestamp min_read_ts_;
