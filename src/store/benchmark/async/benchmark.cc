@@ -91,6 +91,10 @@ DEFINE_uint64(num_shards, 1, "number of shards in the system");
 DEFINE_bool(ping_replicas, false, "determine latency to replicas via pings");
 DEFINE_string(net_config_path, "", "path to network configuration file");
 DEFINE_bool(wo_replacement, false, "without replacement on key per transaction");
+DEFINE_uint64(hot_key_position, 0,
+              "one-based issue position for the hottest Zipf key when selected; 0 keeps draw order");
+DEFINE_uint32(workload_seed, 0,
+              "seed for microbenchmark key selection, with 0 using the default RNG");
 
 DEFINE_bool(debug_stats, false, "record stats related to debugging");
 
@@ -505,6 +509,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (FLAGS_hot_key_position > 0 &&
+        (benchMode != BENCH_MICRO || keySelectionMode != KEYS_ZIPF ||
+         !FLAGS_wo_replacement || FLAGS_hot_key_position > FLAGS_client_fanout))
+    {
+        std::cerr << "--hot_key_position requires the Zipf microbenchmark with "
+                     "--wo_replacement and a position within --client_fanout." << std::endl;
+        return 1;
+    }
+
     // parse partitioner
     partitioner_t partType = DEFAULT;
     int numParts = sizeof(partitioner_args);
@@ -810,7 +823,9 @@ int main(int argc, char **argv)
             FLAGS_client_fanout,
             to_issue_concurrent,
             FLAGS_client_read_percentage,
-            FLAGS_wo_replacement);
+            FLAGS_wo_replacement,
+            FLAGS_hot_key_position,
+            FLAGS_workload_seed);
         break;
 
     default:

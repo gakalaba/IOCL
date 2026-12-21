@@ -61,6 +61,8 @@ namespace micro
                     bool issueConcurrent,
                     uint32_t read_percentage,
                     bool wo_replacement,
+                    uint64_t hot_key_position,
+                    uint32_t workload_seed,
                     const std::string &latencyFilename = "latency");
 
         virtual ~MicroClient();

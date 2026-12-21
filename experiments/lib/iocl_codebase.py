@@ -114,6 +114,10 @@ class IOCLCodebase:
             client_command += ' --client_read_percentage %d' % config['client_read_percentage']
         if 'client_wo_replacement' in config and config['client_wo_replacement']:
             client_command += ' --wo_replacement'
+        if config.get('client_hot_key_position'):
+            client_command += ' --hot_key_position %d' % config['client_hot_key_position']
+        if config.get('client_workload_seed'):
+            client_command += ' --workload_seed %d' % config['client_workload_seed']
 
         if 'client_switch_probability' in config:
             client_command += ' --client_switch_probability %f' % config['client_switch_probability']

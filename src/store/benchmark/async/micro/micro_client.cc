@@ -28,7 +28,9 @@
 #include "store/benchmark/async/micro/micro_client.h"
 #include "store/benchmark/async/retwis/add_user.h"
 
+#include <algorithm>
 #include <iostream>
+#include <random>
 
 #include "store/benchmark/async/micro/big_transaction.h"
 #include "store/benchmark/async/micro/app_request.h"
@@ -46,6 +48,8 @@ namespace micro
                              bool retryAborted, uint32_t maxBackoff, uint32_t maxAttempts, uint64_t fanout, bool issueConcurrent,
                              uint32_t read_percentage,
                              bool wo_replacement,
+                             uint64_t hot_key_position,
+                             uint32_t workload_seed,
                              const std::string &latencyFilename)
         : BenchmarkClient(client, timeout, transport, id,
                           mode,
@@ -64,9 +68,10 @@ namespace micro
         ASSERT(fanout > 0);
         allKeyIdxs.reserve(fanout * max_txns_per_client_);
         std::unordered_set<int> seenKeys_;
-        std::mt19937 &rand = GetRand();
+        std::seed_seq key_seed{workload_seed, static_cast<uint32_t>(id)};
+        std::mt19937 key_rng(key_seed);
+        std::mt19937 &rand = workload_seed == 0 ? GetRand() : key_rng;
         for (int i = 0; i < max_txns_per_client_; i++) {
-            rand = GetRand();
             if (!wo_replacement_) {
                 for (int i = 0; i < fanout; ++i)
                 {
@@ -80,6 +85,18 @@ namespace micro
                     seenKeys_.insert(ki);
                     allKeyIdxs.push_back(ki);
                 }
+            }
+            if (hot_key_position == 0) {
+                continue;
+            }
+            // Reorder the generated keys without drawing any additional random numbers.
+            auto begin = allKeyIdxs.end() - fanout;
+            auto hot = std::find(begin, allKeyIdxs.end(), 0);
+            auto target = begin + (hot_key_position - 1);
+            if (hot < target) {
+                std::rotate(hot, hot + 1, target + 1);
+            } else if (hot != allKeyIdxs.end() && hot > target) {
+                std::rotate(target, hot, hot + 1);
             }
         }
     }
