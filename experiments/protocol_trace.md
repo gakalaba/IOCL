@@ -41,6 +41,21 @@ Run the summary on CSVs from a single benchmark run. It includes warmup and cool
 python3 experiments/summarize_protocol_trace.py /tmp/my-run.*.csv > summary.json
 ```
 
+## Figure 7 workload follow-ups
+
+Run either follow-up after the current cluster sweep finishes. Append `--dry-run` to preview its subruns.
+
+```sh
+python3 figure7_sweep.py --experiment key-position
+python3 figure7_sweep.py --experiment replacement
+```
+
+Both use Ellis with 0% reads, Zipf 0.99, and the Figure 7 client counts and shard placement. The position sweep runs fanouts 4 and 16. It compares draw order with moving the hottest key to positions 1, 2, and 4 at fanout 4 and positions 1, 8, and 16 at fanout 16. The position arms preserve the generated key sets, seeds, and the relative order of all other operations. A custom config can set `client_hot_key_position` to any one-based position within the fanout with `client_wo_replacement: true`. Omit the position or set it to zero to keep draw order. The replacement sweep runs at fanout 16 and compares distinct keys with independent Zipf draws that can repeat keys within an application request.
+
+Both follow-ups set `client_workload_seed` to 1. The benchmark combines that seed with the client ID for deterministic key generation. For custom matched comparisons, use the same nonzero seed in each arm.
+
+Compare the application-request latency CDFs alongside the per-operation POQ and ε distributions. In these concurrent, closed-loop runs, a key `0` arrival with `n` predecessors was issued at position `n + 1`. Trace sampling can leave a request's other operations unobserved. A short run at sample rate 1 with zero trace drops exposes the full key sets and repeated-key frequency.
+
 ## IOCL_CT
 
 Join operation stages by shard and tag. The client CSV puts the shard in column `a` on send and reply. A tag can repeat across shards. Replica milestones are recorded on the shard leader. The client send event precedes coordination fan-out and the replica ingress event precedes the deferred replica request callback. First-round and final ACK completion can be observed at admission if all ACKs were already buffered or the operation had zero predecessors. The arrival-to-first-round-completion metric uses the buffered receive timestamps when available and floors the elapsed time at zero.
