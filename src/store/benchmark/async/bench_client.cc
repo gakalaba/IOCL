@@ -410,7 +410,7 @@ void BenchmarkClient::GetCallback(const uint64_t session_id, int status,
             ExecuteNextOperation(session_id);
         }
     }
-    else if (status == REPLY_FAIL)
+    else if (status == REPLY_FAIL || status == REPLY_NOT_FOUND)
     {
         ExecuteAbort(session_id, ABORTED_SYSTEM);
     }

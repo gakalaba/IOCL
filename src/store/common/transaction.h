@@ -25,7 +25,8 @@
 #define REPLY_NETWORK_FAILURE 5
 #define REPLY_WAIT 6
 #define REPLY_PREPARED 7
-#define REPLY_MAX 8
+#define REPLY_NOT_FOUND 8
+#define REPLY_MAX 9
 
 class Transaction {
    private:

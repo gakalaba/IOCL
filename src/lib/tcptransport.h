@@ -88,6 +88,8 @@ public:
     virtual void CancelAllTimers() override;
     virtual void Flush() override;
 
+    event_base *EventBase() const { return libeventBase; }
+
     void DispatchTP(std::function<void *()> f, std::function<void(void *)> cb);
 
     TCPTransportAddress

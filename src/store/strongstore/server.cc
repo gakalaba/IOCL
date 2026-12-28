@@ -295,14 +295,16 @@ namespace strongstore
 
             std::pair<TimestampID, std::string> value;
             // read the value from the store! this doesn't need to be replicated
-            ASSERT(store_.get(key, value));
+            const bool found = store_.get(key, value);
 
             get_reply_.Clear();
             get_reply_.mutable_rid()->CopyFrom(msg.rid());
-            get_reply_.set_status(REPLY_OK);
-
-            get_reply_.set_val(value.second);
-            value.first.timestamp.serialize(get_reply_.mutable_timestamp());
+            get_reply_.set_status(found ? REPLY_OK : REPLY_NOT_FOUND);
+            if (found)
+            {
+                get_reply_.set_val(value.second);
+                value.first.timestamp.serialize(get_reply_.mutable_timestamp());
+            }
 
             // respond back to the client (shard client)
             transport_->SendMessage(this, remote, MsgType::GET_REPLY_TYPE, get_reply_);
@@ -454,12 +456,13 @@ namespace strongstore
                     // ASSERT(locks_.HasReadLock(transaction_id, reply.key));
 
                     std::pair<TimestampID, std::string> value;
-                    ASSERT(store_.get(reply.key, value));
-
-                    get_reply_.set_status(REPLY_OK);
-                    get_reply_.set_val(value.second);
-
-                    value.first.timestamp.serialize(get_reply_.mutable_timestamp());
+                    const bool found = store_.get(reply.key, value);
+                    get_reply_.set_status(found ? REPLY_OK : REPLY_NOT_FOUND);
+                    if (found)
+                    {
+                        get_reply_.set_val(value.second);
+                        value.first.timestamp.serialize(get_reply_.mutable_timestamp());
+                    }
 
                     transport_->SendMessage(this, *reply.remote, MsgType::GET_REPLY_TYPE, get_reply_);
 
