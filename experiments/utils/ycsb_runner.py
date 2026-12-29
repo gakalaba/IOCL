@@ -35,7 +35,8 @@ def validate(config):
     settings = config['ycsb']
     options = {'fanout': 1, 'fieldcount': 1, 'value_size': 100, 'num_keys': 1000,
                'operation_count': 1000, 'adapter_port': 9876,
-               'request_timeout_ms': 5000, 'phase_timeout_seconds': 14400, 'build_jobs': 8}
+               'request_timeout_ms': 5000, 'phase_timeout_seconds': 14400, 'build_jobs': 8,
+               'preload_timeout_seconds': 300}
     for key, default in options.items():
         settings.setdefault(key, default)
     threads = settings.setdefault('threads_per_client', 1)
@@ -46,6 +47,8 @@ def validate(config):
         raise ValueError('ycsb.threads_per_client must contain distinct thread counts')
     settings.setdefault('load_threads_per_client', thread_counts[0])
     settings.setdefault('target_ops_per_sec', 0)
+    if settings.setdefault('load_mode', 'client') not in ('client', 'preload'):
+        raise ValueError('ycsb.load_mode must be client or preload')
     for key in list(options) + ['load_threads_per_client']:
         if type(settings[key]) is not int or settings[key] <= 0:
             raise ValueError('ycsb.{} must be a positive integer'.format(key))
@@ -198,25 +201,27 @@ class Deployment:
             for future in futures:
                 future.result()
 
-    def wait_for_adapters(self, directory, services, names):
-        message = 'YCSB adapter listening on'
-        deadline = time.monotonic() + 60
-        pending = set(names)
+    def wait_for_logs(self, services, logs, message, timeout):
+        deadline = time.monotonic() + timeout
+        pending = {}
+        for host, logfile in logs:
+            pending.setdefault(host, []).append(logfile)
         while pending:
             check_alive(services)
-            for name in list(pending):
-                logfile = directory / ('adapter-' + name + '.log')
+            for host, files in list(pending.items()):
                 if self.local:
-                    ready = logfile.exists() and message in logfile.read_text(errors='replace')
+                    ready = all(path.exists() and message in path.read_text(errors='replace') for path in files)
                 else:
-                    remote_log = self.root / logfile.relative_to(self.directory)
-                    args = self.remote(self.clients[name], command_line(['grep', '-qF', message, remote_log]))
-                    ready = subprocess.run(args, timeout=10).returncode == 0
+                    checks = ['grep -qF {} {}'.format(shlex.quote(message), shlex.quote(str(
+                        self.root / path.relative_to(self.directory)))) for path in files]
+                    ready = subprocess.run(self.remote(host, ' && '.join(checks)),
+                                           timeout=10, stderr=subprocess.DEVNULL).returncode == 0
                 if ready:
-                    pending.remove(name)
+                    del pending[host]
             if pending:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError('Adapters failed to start on {}. See {}'.format(sorted(pending), directory))
+                    files = [str(path) for paths in pending.values() for path in paths]
+                    raise RuntimeError('Timed out waiting for {} in {}'.format(message, ', '.join(files)))
                 time.sleep(0.2)
 
     def collect(self, directory):
@@ -375,9 +380,12 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
     workdir = deployment.root / directory.relative_to(deployment.directory)
     artifacts = deployment.root / 'artifacts'
     server_protocol, consistency = PROTOCOLS[protocol]
+    preload = settings['load_mode'] == 'preload'
     load_threads = settings['load_threads_per_client']
-    workers = max(threads, load_threads)
+    workers = threads if preload else max(threads, load_threads)
     services = []
+    replica_logs = []
+    adapter_logs = []
     ports = {}
     try:
         with ExitStack() as processes:
@@ -392,10 +400,19 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
                             '--clock_error=' + str(config.get('truetime_error', 0)),
                             '--replica_config_path=' + str(workdir / REPLICA_CONFIG),
                             '--shard_config_path=' + str(workdir / SHARD_CONFIG)]
-                    services.append(deployment.start(deployment.servers[name], directory,
-                                                     'server-{}-{}'.format(shard, replica), args, processes))
-            time.sleep(config.get('server_load_time', 2))
-            check_alive(services)
+                    if preload:
+                        args.append('--ycsb_preload_value_size=' + str(settings['value_size']))
+                    host = deployment.servers[name]
+                    service = deployment.start(host, directory, 'server-{}-{}'.format(shard, replica), args, processes)
+                    services.append(service)
+                    replica_logs.append((host, service[1]))
+            if preload:
+                print('{}: preloading {} records on replicas'.format(directory.name, settings['num_keys']), flush=True)
+                deployment.wait_for_logs(services, replica_logs, 'YCSB preload server ready.',
+                                         settings['preload_timeout_seconds'])
+            else:
+                time.sleep(config.get('server_load_time', 2))
+                check_alive(services)
             for index, name in enumerate(config['clients']):
                 port = settings['adapter_port'] + index if deployment.local else settings['adapter_port']
                 ports[name] = port
@@ -407,11 +424,16 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
                         '--emulate_wan=' + str(not deployment.local and config.get('server_emulate_wan', False)).lower(),
                         '--net_config_path=' + str(workdir / NETWORK_CONFIG),
                         '--shard_config_path=' + str(workdir / SHARD_CONFIG)]
-                services.append(deployment.start(deployment.clients[name], directory,
-                                                 'adapter-' + name, args, processes))
-            deployment.wait_for_adapters(directory, services, config['clients'])
-            print('{}: loading {} records'.format(directory.name, settings['num_keys']), flush=True)
-            load = run_phase('load', workload, deployment, directory, ports, services, load_threads, skew)
+                host = deployment.clients[name]
+                service = deployment.start(host, directory, 'adapter-' + name, args, processes)
+                services.append(service)
+                adapter_logs.append((host, service[1]))
+            deployment.wait_for_logs(services, adapter_logs, 'YCSB adapter listening on', 60)
+            if preload:
+                load = {'server_preload': settings['num_keys']}
+            else:
+                print('{}: loading {} records'.format(directory.name, settings['num_keys']), flush=True)
+                load = run_phase('load', workload, deployment, directory, ports, services, load_threads, skew)
             print('{}: running workload {}'.format(directory.name, workload), flush=True)
             run = run_phase('run', workload, deployment, directory, ports, services, threads, skew)
     finally:

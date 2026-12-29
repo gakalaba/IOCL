@@ -31,6 +31,7 @@
 #include <valgrind/callgrind.h>
 
 #include <csignal>
+#include <random>
 
 #include "lib/io_utils.h"
 #include "lib/protocol_trace.h"
@@ -196,6 +197,19 @@ DEFINE_uint64(num_keys, 0, "number of keys to generate");
 DEFINE_string(data_file_path, "",
               "path to file containing key-value pairs to be loaded");
 DEFINE_bool(preload_keys, false, "load keys into server if generating keys");
+DEFINE_uint32(ycsb_preload_value_size, 0, "Preload YCSB keys with this many bytes per value");
+
+static std::string YcsbStorageKey(uint64_t recordId)
+{
+    // Match YCSB's Utils.fnvhash64 and the binding's decimal key conversion.
+    uint64_t hash = 0xCBF29CE484222325ULL;
+    for (int i = 0; i < 8; ++i)
+    {
+        hash = (hash ^ (recordId & 0xff)) * 1099511628211ULL;
+        recordId >>= 8;
+    }
+    return std::to_string((hash >> 63) ? 0 - hash : hash);
+}
 
 Server *server = nullptr;
 TransportReceiver *replica = nullptr;
@@ -215,6 +229,14 @@ int main(int argc, char **argv)
         "           processing system.");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
+    if (FLAGS_ycsb_preload_value_size != 0 &&
+        (FLAGS_num_keys == 0 || FLAGS_ycsb_preload_value_size > 65536 || FLAGS_preload_keys ||
+         !FLAGS_data_file_path.empty() || !FLAGS_keys_path.empty()))
+    {
+        std::cerr << "YCSB preload requires num_keys, a value size of at most 65536, "
+                     "and no other preload source." << std::endl;
+        return 1;
+    }
     Notice("Starting server.");
 
     TrueTime tt{FLAGS_clock_error};
@@ -391,7 +413,27 @@ int main(int argc, char **argv)
     size_t loaded = 0;
     size_t stored = 0;
     std::vector<int> txnGroups;
-    if (FLAGS_data_file_path.empty() && FLAGS_keys_path.empty())
+    if (FLAGS_ycsb_preload_value_size != 0)
+    {
+        std::mt19937 random(FLAGS_group_idx);
+        std::string value(FLAGS_ycsb_preload_value_size, ' ');
+        for (uint64_t id = 0; id < FLAGS_num_keys; ++id)
+        {
+            const auto key = YcsbStorageKey(id);
+            if ((*part)(key, FLAGS_num_shards, FLAGS_group_idx, txnGroups) == FLAGS_group_idx)
+            {
+                // Every replica of this shard generates the same dataset.
+                for (auto &byte : value)
+                {
+                    byte = static_cast<char>(' ' + random() % 95);
+                }
+                server->Load(key, value, Timestamp());
+                ++stored;
+            }
+        }
+        Notice("Preloaded %zu YCSB records in shard %lu.", stored, FLAGS_group_idx);
+    }
+    else if (FLAGS_data_file_path.empty() && FLAGS_keys_path.empty())
     {
         if (FLAGS_num_keys > 0)
         {
@@ -545,6 +587,10 @@ int main(int argc, char **argv)
     std::signal(SIGTERM, Cleanup);
     std::signal(SIGINT, Cleanup);
 
+    if (FLAGS_ycsb_preload_value_size != 0)
+    {
+        Notice("YCSB preload server ready.");
+    }
     CALLGRIND_START_INSTRUMENTATION;
     tport->Run();
     CALLGRIND_STOP_INSTRUMENTATION;
