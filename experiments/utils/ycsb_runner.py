@@ -258,12 +258,19 @@ class Deployment:
             script = 'cd {} && echo "$$" > {} && exec {} > {} 2>&1'.format(
                 shlex.quote(str(remote_directory)), shlex.quote(str(pidfile)),
                 command_line(args), shlex.quote(logfile.name))
-            process = subprocess.Popen(self.remote(host, script))
+            # Keep SSH out of the controller's terminal process group. On Ctrl-C
+            # the controller can still use its cleanup callbacks to stop the remote job.
+            process = subprocess.Popen(self.remote(host, script), start_new_session=True)
             stack.callback(self.stop, process, host, pidfile, remote_directory)
         return process, logfile
 
     def stop(self, process, host, pidfile, remote_directory):
-        if process.poll() is not None:
+        status = process.poll()
+        if self.local and status is not None:
+            return
+        # SSH status 255 or a locally signaled SSH process does not establish
+        # whether the remote process has exited.
+        if not self.local and status is not None and 0 <= status < 255:
             return
         if self.local:
             os.killpg(process.pid, signal.SIGTERM)
