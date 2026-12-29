@@ -559,6 +559,10 @@ def run_multiple_experiments(config_file, executor):
     with open(config_file) as f:
         config = json.load(f)
 
+        if 'ycsb' in config:
+            from utils.ycsb_runner import run_ycsb_experiments
+            return run_ycsb_experiments(config, config_file, executor)
+
         if '__is_top_level' not in config:
             config['__is_top_level'] = True
 

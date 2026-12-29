@@ -21,6 +21,7 @@ DEFINE_uint32(port, 9876, "Loopback port for YCSB");
 DEFINE_uint32(workers, 1, "Maximum simultaneous YCSB worker connections");
 DEFINE_uint32(client_id, 1, "First client ID in a unique range of workers client IDs");
 DEFINE_uint32(timeout_ms, 5000, "Backend request deadline in milliseconds");
+DEFINE_bool(emulate_wan, false, "Use WAN-aware transaction coordinator selection");
 DEFINE_uint64(clock_error, 0, "TrueTime clock error in microseconds");
 DEFINE_string(protocol_mode, "vr", "vr, iocl_ct, or span-lock");
 DEFINE_string(shard_config_path, "", "Client-facing shard configuration file");
@@ -52,7 +53,7 @@ public:
         : transport_(transport),
           client_(protocol == strongstore::PROTO_STRONG ? strongstore::SS : strongstore::LIN,
                   protocol, network, region, config, clientId, config.g, -1,
-                  &transport, &partitioner_, clock_, false, 1.0, 1, false),
+                  &transport, &partitioner_, clock_, false, 1.0, 1, FLAGS_emulate_wan),
           session_(client_.BeginSession()) {}
 
     ~Worker() { Disconnect(); }
