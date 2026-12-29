@@ -155,6 +155,14 @@ def build(config, directory):
         package = artifacts / 'ycsb'
         package.mkdir()
         run(['tar', '-xzf', str(archive), '--strip-components=1', '-C', str(package)], directory)
+        if settings.get('bundle_java') and not settings.get('java'):
+            java_home = os.environ.get('JAVA_HOME')
+            jlink = str(Path(java_home) / 'bin/jlink') if java_home else shutil.which('jlink')
+            if not jlink or not Path(jlink).is_file():
+                raise RuntimeError('ycsb.bundle_java needs jlink on the controller. Set JAVA_HOME to a JDK 11 or newer.')
+            run([jlink, '--add-modules', 'java.se,jdk.unsupported,jdk.management',
+                 '--strip-debug', '--no-man-pages', '--no-header-files', '--compress=2',
+                 '--output', str(package / 'runtime')], directory)
     shutil.copy2(native / 'store/server', artifacts / 'server')
     shutil.copy2(native / 'store/benchmark/async/ycsb_adapter', artifacts / 'ycsb_adapter')
     return artifacts
@@ -192,8 +200,10 @@ class Deployment:
     def upload(self, host, path):
         relative = path.relative_to(self.directory)
         destination = self.root / relative
-        subprocess.run(self.remote(host, command_line(['mkdir', '-p', destination.parent])), check=True)
-        self.sync(host, path, destination, True)
+        # Several destinations can share storage. Copy contents so an existing
+        # target directory never causes rsync to add another path component.
+        subprocess.run(self.remote(host, command_line(['mkdir', '-p', destination])), check=True)
+        self.sync(host, str(path) + '/', str(destination) + '/', True)
 
     def distribute(self, path):
         if not self.local:
@@ -323,11 +333,12 @@ def run_phase(phase, workload, deployment, directory, ports, services, threads, 
         raise ValueError('ycsb.target_ops_per_sec must be at least the number of active client hosts')
     rates = {host: rate for host, _, rate in partition(target, [name for name, _, _ in assignment])}
     package = deployment.root / 'artifacts/ycsb'
+    java = settings.get('java') or (package / 'runtime/bin/java' if settings.get('bundle_java') else 'java')
 
     with ExitStack() as processes:
         clients = []
         for host, start, operations in assignment:
-            args = [settings.get('java', 'java'), '-cp', str(package / 'lib/*'), 'site.ycsb.Client',
+            args = [java, '-cp', str(package / 'lib/*'), 'site.ycsb.Client',
                     '-load' if loading else '-t', '-db', DB_CLASS,
                     '-P', package / 'workloads' / ('workload' + workload.lower()), '-threads', threads]
             properties = {'fieldcount': settings['fieldcount'], 'fieldlength': settings['value_size'],
