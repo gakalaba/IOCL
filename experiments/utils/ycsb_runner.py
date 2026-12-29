@@ -57,12 +57,29 @@ def validate(config):
         raise ValueError('num_keys plus operation_count exceeds the YCSB key chooser range')
     if type(settings['target_ops_per_sec']) is not int or settings['target_ops_per_sec'] < 0:
         raise ValueError('ycsb.target_ops_per_sec must be a nonnegative integer')
-    for key, allowed in [('workloads', ('A', 'B', 'C', 'D')), ('protocols', PROTOCOLS)]:
+    network_modes = settings.get('network_modes')
+    choices = [('workloads', ('A', 'B', 'C', 'D')), ('protocols', PROTOCOLS)]
+    if network_modes is not None:
+        choices.append(('network_modes', ('wan', 'lan')))
+    for key, allowed in choices:
         values = settings.get(key)
         if not isinstance(values, list) or not values or any(not isinstance(value, str) or value not in allowed for value in values):
             raise ValueError('ycsb.{} must list values from {}'.format(key, list(allowed)))
         if len(set(values)) != len(values):
             raise ValueError('ycsb.{} must contain distinct values'.format(key))
+
+    if network_modes and config.get('run_locally') and 'wan' in network_modes:
+        raise ValueError('Configured WAN emulation requires the remote topology')
+    skew = settings.get('zipfian_constant', 0.99)
+    skew_values = skew if isinstance(skew, list) else [skew]
+    if (not skew_values or any(type(value) not in (int, float) or not 0 <= value < 1 for value in skew_values)
+            or len(set(skew_values)) != len(skew_values)):
+        raise ValueError('ycsb.zipfian_constant must specify distinct numbers in [0, 1)')
+    percentiles = settings.get('latency_percentiles')
+    if percentiles is not None and (not isinstance(percentiles, list) or not percentiles
+                                    or any(type(p) not in (int, float) or not 0 < p <= 100 for p in percentiles)
+                                    or len(set(percentiles)) != len(percentiles)):
+        raise ValueError('ycsb.latency_percentiles must list distinct numbers greater than 0 and at most 100')
 
     clients = config['clients']
     shards = config['shards']
@@ -107,7 +124,7 @@ def validate(config):
         if end_port > 65536 or set(range(config['server_port'], end_port)).intersection(
                 range(settings['adapter_port'], settings['adapter_port'] + len(clients))):
             raise ValueError('Replica ports are out of range or overlap adapter ports')
-    return thread_counts
+    return thread_counts, skew_values
 
 
 def build(config, directory):
@@ -288,7 +305,7 @@ def phase_metrics(logfile, expected):
     return completed
 
 
-def run_phase(phase, workload, deployment, directory, ports, services, threads):
+def run_phase(phase, workload, deployment, directory, ports, services, threads, skew):
     settings = deployment.config['ycsb']
     loading = phase == 'load'
     hosts = deployment.config['clients']
@@ -314,7 +331,12 @@ def run_phase(phase, workload, deployment, directory, ports, services, threads):
             if loading:
                 properties.update(insertstart=start, insertcount=operations)
             else:
-                properties.update(operationcount=operations, stopontransactioninserterror='true')
+                properties.update(operationcount=operations, stopontransactioninserterror='true', zipfianconstant=skew)
+                percentiles = settings.get('latency_percentiles')
+                if percentiles is not None:
+                    properties['hdrhistogram.percentiles'] = ','.join(map(str, percentiles))
+                    properties['hdrhistogram.fileoutput'] = 'true'
+                    properties['hdrhistogram.output.path'] = 'run-{}-'.format(host)
                 if target:
                     args.extend(['-target', rates[host]])
             for key, value in properties.items():
@@ -338,11 +360,11 @@ def run_phase(phase, workload, deployment, directory, ports, services, threads):
     return {logfile.name: phase_metrics(logfile, expected) for _, logfile, expected in clients}
 
 
-def run_case(config, deployment, directory, protocol, workload, threads):
+def run_case(config, deployment, directory, protocol, workload, threads, skew):
     settings = config['ycsb']
     directory.mkdir()
     config_file = directory / 'config.json'
-    case_settings = dict(settings, threads_per_client=threads)
+    case_settings = dict(settings, threads_per_client=threads, zipfian_constant=skew)
     write_json(config_file, dict(config, protocol=protocol, workload=workload, ycsb=case_settings))
     with tempfile.TemporaryDirectory(dir=str(directory)) as staging:
         topology_config = dict(config, base_local_exp_directory=staging)
@@ -389,16 +411,16 @@ def run_case(config, deployment, directory, protocol, workload, threads):
                                                  'adapter-' + name, args, processes))
             deployment.wait_for_adapters(directory, services, config['clients'])
             print('{}: loading {} records'.format(directory.name, settings['num_keys']), flush=True)
-            load = run_phase('load', workload, deployment, directory, ports, services, load_threads)
+            load = run_phase('load', workload, deployment, directory, ports, services, load_threads, skew)
             print('{}: running workload {}'.format(directory.name, workload), flush=True)
-            run = run_phase('run', workload, deployment, directory, ports, services, threads)
+            run = run_phase('run', workload, deployment, directory, ports, services, threads, skew)
     finally:
         deployment.collect(directory)
     write_json(directory / 'summary.json', {'protocol': protocol, 'workload': workload, 'load': load, 'run': run})
 
 
 def run_ycsb_experiments(config, config_file, executor):
-    thread_counts = validate(config)
+    thread_counts, skew_values = validate(config)
     settings = config['ycsb']
     output = ROOT / config.get('base_local_exp_directory', 'experiments/printdbg/YCSB')
     output.mkdir(parents=True, exist_ok=True)
@@ -410,16 +432,25 @@ def run_ycsb_experiments(config, config_file, executor):
     except subprocess.CalledProcessError as error:
         raise RuntimeError('Build failed. See {}'.format(directory / 'build.log')) from error
     deployment.distribute(artifacts)
-    if not deployment.local:
-        from utils.experiment_util import setup_delays
-        setup_delays(config, config.get('server_emulate_wan', False), executor)
     sweep = isinstance(settings['threads_per_client'], list)
-    for protocol, workload, threads, repeat in product(settings['protocols'], settings['workloads'], thread_counts,
-                                                        range(config['num_experiment_runs'])):
-        label = '{}-{}'.format(protocol, workload)
-        if sweep:
-            label += '-threads-{}'.format(threads)
-        case = directory / '{}-{}'.format(label, repeat)
-        run_case(config, deployment, case, protocol, workload, threads)
+    skew_sweep = isinstance(settings.get('zipfian_constant'), list)
+    for network in settings.get('network_modes', [None]):
+        case_root = directory if network is None else directory / network
+        case_root.mkdir(exist_ok=True)
+        wan = config.get('server_emulate_wan', False) if network is None else network == 'wan'
+        case_config = dict(config, server_emulate_wan=wan)
+        if not deployment.local:
+            from utils.experiment_util import setup_delays
+            setup_delays(case_config, wan, executor)
+        cases = product(settings['protocols'], settings['workloads'], thread_counts, skew_values,
+                        range(config['num_experiment_runs']))
+        for protocol, workload, threads, skew, repeat in cases:
+            label = '{}-{}'.format(protocol, workload)
+            if sweep:
+                label += '-threads-{}'.format(threads)
+            if skew_sweep:
+                label += '-zipf-{}'.format(skew)
+            case = case_root / '{}-{}'.format(label, repeat)
+            run_case(case_config, deployment, case, protocol, workload, threads, skew)
     print('YCSB results in {}'.format(directory), flush=True)
     return str(directory), []

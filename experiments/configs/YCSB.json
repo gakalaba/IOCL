@@ -12,6 +12,9 @@
       "iocl_ct",
       "span-lock"
     ],
+    "network_modes": ["wan", "lan"],
+    "latency_percentiles": [50, 90, 99, 99.9],
+    "zipfian_constant": [0.8, 0.9, 0.99],
     "fanout": 1,
     "fieldcount": 1,
     "value_size": 100,
@@ -22,7 +25,7 @@
     "workload_d_client": "client-0-0",
     "adapter_port": 9876,
     "request_timeout_ms": 5000,
-    "phase_timeout_seconds": 14400
+    "phase_timeout_seconds": 43200
   },
   "server_names": [
     "us-east-1-0",
