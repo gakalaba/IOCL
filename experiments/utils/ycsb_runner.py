@@ -178,7 +178,7 @@ def command_line(args):
 
 
 class Deployment:
-    def __init__(self, config, directory, executor):
+    def __init__(self, config, directory, executor, remote_run_name=None):
         self.config = config
         self.directory = directory
         self.executor = executor
@@ -189,7 +189,7 @@ class Deployment:
             self.servers = dict.fromkeys(config['server_names'])
             self.clients = dict.fromkeys(config['clients'])
         else:
-            self.root = Path(config['base_remote_exp_directory']) / directory.name
+            self.root = Path(config['base_remote_exp_directory']) / (remote_run_name or directory.name)
             self.servers = {name: get_server_host(config, name) for name in config['server_names']}
             self.clients = {name: get_client_host(config, name) for name in config['clients']}
         self.hosts = set(self.servers.values()) | set(self.clients.values())
@@ -280,14 +280,30 @@ class Deployment:
         if self.local:
             os.killpg(process.pid, signal.SIGTERM)
         else:
-            # Confirm the PID still belongs to this run before signaling it.
-            script = ('if read -r pid < {pidfile} && [ "$(readlink /proc/"$pid"/cwd)" = {cwd} ]; '
-                      'then kill -TERM "$pid"; fi').format(
-                          pidfile=shlex.quote(str(pidfile)), cwd=shlex.quote(str(remote_directory)))
+            # Wait for the owned remote process itself. An SSH exit alone
+            # does not guarantee that the replica has released its ports.
+            script = '''
+                owns_pid() {{ [ "$(readlink /proc/"$pid"/cwd)" = {cwd} ]; }}
+                if ! read -r pid 2>/dev/null < {pidfile} || ! owns_pid; then exit 0; fi
+                kill -TERM "$pid" 2>/dev/null || ! owns_pid || exit 1
+                for ((i=0; i<50; i++)); do
+                    owns_pid || exit 0
+                    sleep 0.1
+                done
+                if owns_pid; then
+                    echo "Force-stopping stuck YCSB process $pid on $(hostname)" >&2
+                    kill -KILL "$pid" 2>/dev/null || ! owns_pid || exit 1
+                fi
+                for ((i=0; i<20; i++)); do
+                    owns_pid || exit 0
+                    sleep 0.1
+                done
+                ! owns_pid
+            '''.format(pidfile=shlex.quote(str(pidfile)), cwd=shlex.quote(str(remote_directory)))
             try:
-                subprocess.run(self.remote(host, script), check=True, timeout=15)
+                subprocess.run(self.remote(host, script), check=True, timeout=20)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                print('Could not stop process on {}: {}'.format(host, error), flush=True)
+                raise RuntimeError('Could not verify process exit on {} ({}).'.format(host, pidfile)) from error
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -464,18 +480,46 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
     write_json(directory / 'summary.json', {'protocol': protocol, 'workload': workload, 'load': load, 'run': run})
 
 
+def completed_case(case, protocol, workload, operations):
+    summary = case / 'summary.json'
+    if not summary.is_file():
+        return False
+    try:
+        data = json.loads(summary.read_text(encoding='utf-8'))
+        return (data['protocol'] == protocol and data['workload'] == workload
+                and sum(data['run'].values()) == operations)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def run_ycsb_experiments(config, config_file, executor):
+    resume = os.environ.get('IOCL_YCSB_RESUME_DIR')
+    archive_directory = None
+    if resume:
+        directory = Path(resume).resolve(strict=True)
+        requested = directory / 'requested.json'
+        if not requested.is_file() or config != json.loads(requested.read_text(encoding='utf-8')):
+            raise ValueError('Resume requires the same configuration as {}'.format(requested))
+        artifacts = directory / 'artifacts'
+        if not all((artifacts / name).is_file() for name in ('server', 'ycsb_adapter')) or not (artifacts / 'ycsb/lib').is_dir():
+            raise RuntimeError('Resume requires the original built artifacts in {}'.format(artifacts))
+        archive_directory = Path(tempfile.mkdtemp(prefix='resume-', dir=str(directory)))
+        remote_run_name = '{}-{}'.format(directory.name, archive_directory.name)
+        print('Resuming YCSB results in {}'.format(directory), flush=True)
+    else:
+        remote_run_name = None
+        output = ROOT / config.get('base_local_exp_directory', 'experiments/printdbg/YCSB')
+        output.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix=Path(config_file).stem + '-', dir=str(output)))
+        shutil.copy2(config_file, directory / 'requested.json')
     thread_counts, skew_values = validate(config)
     settings = config['ycsb']
-    output = ROOT / config.get('base_local_exp_directory', 'experiments/printdbg/YCSB')
-    output.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix=Path(config_file).stem + '-', dir=str(output)))
-    shutil.copy2(config_file, directory / 'requested.json')
-    deployment = Deployment(config, directory, executor)
-    try:
-        artifacts = build(config, directory)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError('Build failed. See {}'.format(directory / 'build.log')) from error
+    deployment = Deployment(config, directory, executor, remote_run_name)
+    if not resume:
+        try:
+            artifacts = build(config, directory)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError('Build failed. See {}'.format(directory / 'build.log')) from error
     deployment.distribute(artifacts)
     sweep = isinstance(settings['threads_per_client'], list)
     skew_sweep = isinstance(settings.get('zipfian_constant'), list)
@@ -496,6 +540,13 @@ def run_ycsb_experiments(config, config_file, executor):
             if skew_sweep:
                 label += '-zipf-{}'.format(skew)
             case = case_root / '{}-{}'.format(label, repeat)
+            if archive_directory is not None and case.exists():
+                if completed_case(case, protocol, workload, settings['operation_count']):
+                    print('Skipping completed case {}'.format(case.relative_to(directory)), flush=True)
+                    continue
+                archive = archive_directory / case.relative_to(directory)
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                case.rename(archive)
             run_case(case_config, deployment, case, protocol, workload, threads, skew)
     print('YCSB results in {}'.format(directory), flush=True)
     return str(directory), []
