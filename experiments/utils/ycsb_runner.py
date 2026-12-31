@@ -27,6 +27,11 @@ SHARD_CONFIG = SHARD_CONFIG_FORMAT % 0
 NETWORK_CONFIG = 'network.json'
 
 
+def print_case_progress(message):
+    timestamp = time.strftime('%B %d %Y %H:%M:%S')
+    print('[{}] {}'.format(timestamp, message), flush=True)
+
+
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
 
@@ -425,7 +430,7 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
                     services.append(service)
                     replica_logs.append((host, service[1]))
             if preload:
-                print('{}: preloading {} records on replicas'.format(directory.name, settings['num_keys']), flush=True)
+                print_case_progress('{}: preloading {} records on replicas'.format(directory.name, settings['num_keys']))
                 deployment.wait_for_logs(services, replica_logs, 'YCSB preload server ready.',
                                          settings['preload_timeout_seconds'])
             else:
@@ -452,7 +457,7 @@ def run_case(config, deployment, directory, protocol, workload, threads, skew):
             else:
                 print('{}: loading {} records'.format(directory.name, settings['num_keys']), flush=True)
                 load = run_phase('load', workload, deployment, directory, ports, services, load_threads, skew)
-            print('{}: running workload {}'.format(directory.name, workload), flush=True)
+            print_case_progress('{}: running workload {}'.format(directory.name, workload))
             run = run_phase('run', workload, deployment, directory, ports, services, threads, skew)
     finally:
         deployment.collect(directory)
