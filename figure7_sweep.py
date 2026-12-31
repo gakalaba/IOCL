@@ -14,13 +14,16 @@ from tempfile import TemporaryDirectory, mkdtemp
 ROOT = Path(__file__).resolve().parent
 TEMPLATE = ROOT / "experiments/configs/recreating_figure_7.json"
 RUNNER = ROOT / "experiments/run_multiple_experiments.py"
+ELLIS = ("Ellis", "iocl_ct", "iocl_ct", "lin", 0)
 VARIANTS = (
+    ELLIS,
     ("Spanner", "strong", "span-lock", "ss", 0),
     ("Spanner", "strong", "span-lock", "ss", 50),
-    ("Spanner", "strong", "span-lock", "ss", 90),
-    ("Ellis", "iocl_ct", "iocl_ct", "lin", 0),
-    ("VR", "vr", "vr", "lin", 0),
+    ("Spanner", "strong", "span-lock", "ss", 90)
 )
+#,
+#    ("VR", "vr", "vr", "lin", 0),
+
 DEBUG_FLAGS = tuple(
     f"{role}_{flag}"
     for role in ("client", "server")
@@ -31,6 +34,8 @@ DEBUG_FLAGS = tuple(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without launching experiments.")
+    parser.add_argument("--experiment", choices=("figure7", "key-position", "replacement"),
+                        default="figure7", help="Choose the full matrix or an Ellis follow-up.")
     args = parser.parse_args()
 
     base = json.loads(TEMPLATE.read_text())
@@ -45,10 +50,23 @@ def main():
         partitioner="load_balanced",
         client_rmw_percentage=0,
     )
+    if args.experiment == "key-position":
+        runs = [(ELLIS, fanout, 0.99, {"client_wo_replacement": True,
+                                      "client_hot_key_position": position},
+                 f"key0-pos{position}" if position else "key0-as-drawn")
+                for fanout in (4, 16) for position in (0, 1, fanout // 2, fanout)]
+    elif args.experiment == "replacement":
+        runs = [(ELLIS, 16, 0.99, {"client_wo_replacement": unique,
+                                  "client_hot_key_position": 0},
+                 "unique-keys" if unique else "with-replacement")
+                for unique in (True, False)]
+    else:
+        runs = [(variant, fanout, zipf, {}, "")
+                for variant, fanout, zipf in product(VARIANTS, (1, 4, 16), (0.99, 0.8))]
 
     with TemporaryDirectory(prefix="figure7-sweep-") as temp_dir:
         config_path = Path(temp_dir) / TEMPLATE.name
-        for variant, fanout, zipf in product(VARIANTS, (1, 4, 16), (0.8, 0.9, 0.99)):
+        for variant, fanout, zipf, workload, arm in runs:
             name, protocol, mode, consistency, reads = variant
             processes = 64 if protocol == "vr" else 64 // fanout
             total = len(base["clients"]) * processes
@@ -64,12 +82,18 @@ def main():
                 client_read_percentage=reads * 10,
                 client_write_percentage=(100 - reads) * 10,
             )
+            settings.update(workload)
             label = f"{name}, {reads}% reads, fanout {fanout}, Zipf {zipf}, {total} clients ({processes}/node)"
+            if arm:
+                settings["client_workload_seed"] = 1
+                label += f", {arm}"
             metric = "1BT" if protocol == "strong" else "appreq"
             csv_name = f"aggregate-basic-{metric}.csv"
             slug = {"Spanner": "spanner", "Ellis": "ellis-iocl_ct", "VR": "vr"}[name]
+            prefix = f"figure7-{args.experiment}" if arm else "figure7"
             destination = results / (
-                f"figure7-{slug}-reads{reads}-fanout{fanout}-zipf{zipf}-clients{total}-{sweep_id}"
+                f"{prefix}-{slug}-reads{reads}-fanout{fanout}-zipf{zipf}-clients{total}"
+                f"{'-' + arm if arm else ''}-{sweep_id}"
             )
             print(f"Run   {label}  ->  {destination.relative_to(ROOT)}", flush=True)
             if args.dry_run:
@@ -78,6 +102,8 @@ def main():
             results.mkdir(parents=True, exist_ok=True)
             staging = Path(mkdtemp(prefix=".figure7-running-", dir=results))
             config = dict(base, **settings, base_local_exp_directory=str(staging))
+            if arm:
+                config.pop("src_commit_hash", None)
             for key in ("replication_protocol", "client_protocol_mode", "consistency",
                         "client_total", "client_processes_per_client_node"):
                 config[key] = [settings[key]]
