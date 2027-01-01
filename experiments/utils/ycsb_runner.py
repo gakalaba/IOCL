@@ -494,6 +494,9 @@ def completed_case(case, protocol, workload, operations):
 
 def run_ycsb_experiments(config, config_file, executor):
     resume = os.environ.get('IOCL_YCSB_RESUME_DIR')
+    resume_from = os.environ.get('IOCL_YCSB_RESUME_FROM')
+    if resume_from and not resume:
+        raise ValueError('IOCL_YCSB_RESUME_FROM requires IOCL_YCSB_RESUME_DIR')
     archive_directory = None
     if resume:
         directory = Path(resume).resolve(strict=True)
@@ -514,6 +517,17 @@ def run_ycsb_experiments(config, config_file, executor):
         shutil.copy2(config_file, directory / 'requested.json')
     thread_counts, skew_values = validate(config)
     settings = config['ycsb']
+    networks = settings.get('network_modes', [None])
+    protocols = settings['protocols']
+    start_network = 0
+    start_protocol = 0
+    if resume_from:
+        network, separator, protocol = resume_from.partition('/')
+        if not separator or network not in networks or protocol not in protocols:
+            raise ValueError('IOCL_YCSB_RESUME_FROM must name a configured network and protocol as NETWORK/PROTOCOL')
+        start_network = networks.index(network)
+        start_protocol = protocols.index(protocol)
+        print('Starting at {}; leaving earlier cases out of this run'.format(resume_from), flush=True)
     deployment = Deployment(config, directory, executor, remote_run_name)
     if not resume:
         try:
@@ -523,7 +537,7 @@ def run_ycsb_experiments(config, config_file, executor):
     deployment.distribute(artifacts)
     sweep = isinstance(settings['threads_per_client'], list)
     skew_sweep = isinstance(settings.get('zipfian_constant'), list)
-    for network in settings.get('network_modes', [None]):
+    for index, network in enumerate(networks[start_network:], start=start_network):
         case_root = directory if network is None else directory / network
         case_root.mkdir(exist_ok=True)
         wan = config.get('server_emulate_wan', False) if network is None else network == 'wan'
@@ -531,7 +545,8 @@ def run_ycsb_experiments(config, config_file, executor):
         if not deployment.local:
             from utils.experiment_util import setup_delays
             setup_delays(case_config, wan, executor)
-        cases = product(settings['protocols'], settings['workloads'], thread_counts, skew_values,
+        network_protocols = protocols[start_protocol:] if index == start_network else protocols
+        cases = product(network_protocols, settings['workloads'], thread_counts, skew_values,
                         range(config['num_experiment_runs']))
         for protocol, workload, threads, skew, repeat in cases:
             label = '{}-{}'.format(protocol, workload)
