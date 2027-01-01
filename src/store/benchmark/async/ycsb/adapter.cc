@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lib/tcptransport.h"
@@ -56,7 +57,12 @@ public:
                   &transport, &partitioner_, clock_, false, 1.0, 1, FLAGS_emulate_wan),
           session_(client_.BeginSession()) {}
 
-    ~Worker() { Disconnect(); }
+    ~Worker() {
+        Disconnect();
+        if (retries_ != 0) {
+            Notice("YCSB Spanner transaction retries: %lu", static_cast<unsigned long>(retries_));
+        }
+    }
 
     bool Available() const { return socket_ == nullptr && !pending_; }
 
@@ -138,16 +144,23 @@ private:
             return;
         }
 
+        operation_ = op;
+        key_ = std::move(key);
+        value_ = std::move(value);
         client_.Begin(session_);
-        if (op == kGet) {
-            client_.Get(session_, key,
+        ExecuteTransaction();
+    }
+
+    void ExecuteTransaction() {
+        if (operation_ == kGet) {
+            client_.Get(session_, key_,
                 [this](int status, const std::string &, const std::string &result, Timestamp) {
                     CompleteTransaction(status, result);
                 },
                 [this](int, const std::string &) { CompleteTransaction(REPLY_TIMEOUT); },
                 FLAGS_timeout_ms);
         } else {
-            client_.Put(session_, key, value,
+            client_.Put(session_, key_, value_,
                 [this](int status, const std::string &, const std::string &) {
                     CompleteTransaction(status);
                 },
@@ -158,17 +171,44 @@ private:
 
     void CompleteTransaction(int status, const std::string &value = {}) {
         if (status != REPLY_OK) {
-            const auto reply = status == REPLY_NOT_FOUND ? Reply::NotFound : Reply::Error;
-            client_.Abort(session_, [this, reply]() { Finish(reply); },
-                          [this]() { Finish(Reply::Unavailable); }, FLAGS_timeout_ms);
+            client_.Abort(session_,
+                [this, status]() {
+                    if (status == REPLY_FAIL) {
+                        RetryTransaction();
+                    } else if (status == REPLY_NOT_FOUND) {
+                        Finish(Reply::NotFound);
+                    } else {
+                        Finish(status == REPLY_TIMEOUT ? Reply::Unavailable : Reply::Error);
+                    }
+                },
+                [this]() { Finish(Reply::Unavailable); }, FLAGS_timeout_ms);
             return;
         }
         client_.Commit(session_,
             [this, value](transaction_status_t result) {
-                Finish(result == COMMITTED ? Reply::Ok : Reply::Error,
-                       result == COMMITTED ? value : std::string{});
+                if (result == ABORTED_SYSTEM) {
+                    RetryTransaction();
+                } else if (result == COMMITTED) {
+                    Finish(Reply::Ok, value);
+                } else {
+                    Finish(Reply::Error);
+                }
             },
             [this]() { Finish(Reply::Unavailable); }, FLAGS_timeout_ms);
+    }
+
+    void RetryTransaction() {
+        // Let the abort or commit callback unwind before reusing the client slots.
+        // The original request timer also covers every retry.
+        transport_.Timer(0, [this]() {
+            if (expired_ || !socket_) {
+                Finish(Reply::Unavailable);
+                return;
+            }
+            ++retries_;
+            client_.Retry(session_);
+            ExecuteTransaction();
+        });
     }
 
     void Finish(Reply status, const std::string &value = {}) {
@@ -209,6 +249,10 @@ private:
     bool pending_ = false;
     bool expired_ = false;
     int timer_ = -1;
+    uint8_t operation_ = 0;
+    std::string key_;
+    std::string value_;
+    uint64_t retries_ = 0;
 };
 
 using WorkerPool = std::vector<std::unique_ptr<Worker>>;
